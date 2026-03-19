@@ -1,0 +1,1169 @@
+import {
+  Layout,
+  Button,
+  Tabs,
+  Empty,
+  message,
+  Modal,
+  Switch,
+  Form,
+  ColorPicker,
+  Segmented,
+  Slider,
+  Upload,
+  Input
+} from 'antd'
+import {
+  PlusOutlined,
+  UnorderedListOutlined,
+  CheckSquareOutlined,
+  CalendarOutlined,
+  BookOutlined,
+  SettingOutlined,
+  ExpandAltOutlined,
+  UploadOutlined,
+  DeleteOutlined,
+  LockOutlined,
+  UnlockOutlined
+} from '@ant-design/icons'
+import { useEffect, useRef, useState } from 'react'
+import { Task, CreateTaskDTO, Diary, Settings, Sound, Category } from '../../shared/types'
+import TaskList from './components/TaskList'
+import TaskForm from './components/TaskForm'
+import TaskCalendar from './components/TaskCalendar'
+import PasswordModal from './components/PasswordModal'
+import DiaryEditor from './components/DiaryEditor'
+import dayjs from 'dayjs'
+import clsx from 'clsx'
+
+const { Content } = Layout
+
+function App(): React.JSX.Element {
+  const [tasks, setTasks] = useState<Task[]>([])
+  const [diaries, setDiaries] = useState<Diary[]>([])
+  const [sounds, setSounds] = useState<Sound[]>([])
+  const [categories, setCategories] = useState<Category[]>([])
+  const [newCategoryName, setNewCategoryName] = useState('')
+  const [settings, setSettings] = useState<Settings>({
+    notificationEnabled: true,
+    autoStart: false,
+    theme: 'system',
+    textColor: '#111827',
+    isPinned: false,
+    darkMode: false,
+    backgroundColor: '',
+    backgroundOpacity: 0.94,
+    backgroundImage: '',
+    isLocked: false
+  })
+  const [activeCategory, setActiveCategory] = useState<string>('生活')
+
+  const [isModalOpen, setIsModalOpen] = useState(false)
+  const [isSettingsOpen, setIsSettingsOpen] = useState(false)
+  const [editingTask, setEditingTask] = useState<Task | null>(null)
+  const [activeTab, setActiveTab] = useState('todo')
+  const [initialDate, setInitialDate] = useState<dayjs.Dayjs | null>(null)
+
+  // Diary states
+  const [isPasswordModalVisible, setIsPasswordModalVisible] = useState(false)
+  const [currentPassword, setCurrentPassword] = useState<string | null>(null)
+  const [isDiaryEditorVisible, setIsDiaryEditorVisible] = useState(false)
+  const [editingDiaryDate, setEditingDiaryDate] = useState<dayjs.Dayjs | null>(null)
+  const [editingDiaryCategory, setEditingDiaryCategory] = useState<string>('生活')
+  const [currentDiaryData, setCurrentDiaryData] = useState<Diary | undefined>(undefined)
+
+  const reminderAudioRef = useRef<HTMLAudioElement | null>(null)
+  const reminderAudioContextRef = useRef<AudioContext | null>(null)
+  const soundBufferCacheRef = useRef<Map<string, AudioBuffer>>(new Map())
+  const currentSoundSourceRef = useRef<AudioBufferSourceNode | null>(null)
+
+  const getAudioContext = async () => {
+    const AudioContextCtor = (window.AudioContext || (window as any).webkitAudioContext) as
+      | typeof AudioContext
+      | undefined
+    if (!AudioContextCtor) return null
+
+    if (!reminderAudioContextRef.current) {
+      reminderAudioContextRef.current = new AudioContextCtor()
+    }
+
+    const ctx = reminderAudioContextRef.current
+    if (ctx.state === 'suspended') {
+      try {
+        await ctx.resume()
+      } catch {
+        return null
+      }
+    }
+    return ctx
+  }
+
+  const playBuiltinSound = async (id: string) => {
+    const ctx = await getAudioContext()
+    if (!ctx) return
+
+    const now = ctx.currentTime
+    const gain = ctx.createGain()
+    gain.gain.setValueAtTime(0.0001, now)
+    gain.connect(ctx.destination)
+
+    const osc = ctx.createOscillator()
+    osc.type = 'sine'
+    osc.connect(gain)
+
+    const duration = 3
+    const end = now + duration
+
+    const setBeep = (start: number, length: number, freq: number) => {
+      osc.frequency.setValueAtTime(freq, start)
+      gain.gain.setValueAtTime(0.0001, start)
+      gain.gain.exponentialRampToValueAtTime(0.3, start + 0.02)
+      gain.gain.exponentialRampToValueAtTime(0.0001, start + Math.max(0.03, length - 0.03))
+      gain.gain.setValueAtTime(0.0001, start + length)
+    }
+
+    if (id === 'builtin:1') {
+      setBeep(now, duration, 440)
+    } else if (id === 'builtin:2') {
+      setBeep(now, duration, 660)
+    } else if (id === 'builtin:3') {
+      setBeep(now, duration, 880)
+    } else if (id === 'builtin:4') {
+      setBeep(now, 1.5, 523.25)
+      setBeep(now + 1.5, 1.5, 659.25)
+    } else {
+      setBeep(now, 0.35, 784)
+      setBeep(now + 0.6, 0.35, 784)
+      setBeep(now + 1.2, 0.35, 784)
+      setBeep(now + 1.8, 0.35, 784)
+      setBeep(now + 2.4, 0.35, 784)
+    }
+
+    osc.start(now)
+    osc.stop(end)
+    osc.onended = () => {
+      try {
+        osc.disconnect()
+        gain.disconnect()
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  const playImportedSound = async (soundId: string) => {
+    const ctx = await getAudioContext()
+    if (!ctx) return
+
+    if (currentSoundSourceRef.current) {
+      try {
+        currentSoundSourceRef.current.stop()
+      } catch {
+        // ignore
+      }
+      currentSoundSourceRef.current = null
+    }
+
+    let buffer = soundBufferCacheRef.current.get(soundId)
+    if (!buffer) {
+      const data = await window.api.readSound(soundId)
+      if (!data) return
+
+      const bytes = Uint8Array.from(atob(data.dataBase64), (c) => c.charCodeAt(0))
+      const arrayBuffer = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength)
+      try {
+        buffer = await ctx.decodeAudioData(arrayBuffer)
+        soundBufferCacheRef.current.set(soundId, buffer)
+      } catch {
+        return
+      }
+    }
+
+    const source = ctx.createBufferSource()
+    source.buffer = buffer
+
+    const gain = ctx.createGain()
+    gain.gain.value = 1
+    source.connect(gain)
+    gain.connect(ctx.destination)
+
+    currentSoundSourceRef.current = source
+    source.onended = () => {
+      if (currentSoundSourceRef.current === source) {
+        currentSoundSourceRef.current = null
+      }
+      try {
+        source.disconnect()
+        gain.disconnect()
+      } catch {
+        // ignore
+      }
+    }
+
+    try {
+      source.start(0)
+    } catch {
+      // ignore
+    }
+  }
+
+  const loadData = async () => {
+    try {
+      const [allTasks, userSettings, userSounds, userCategories] = await Promise.all([
+        window.api.getTasks(),
+        window.api.getSettings(),
+        window.api.getSounds(),
+        window.api.getCategories()
+      ])
+
+      const sortedTasks = allTasks.sort((a, b) => {
+        if (a.isCompleted === b.isCompleted) {
+          return dayjs(a.reminderTime).valueOf() - dayjs(b.reminderTime).valueOf()
+        }
+        return a.isCompleted ? 1 : -1
+      })
+
+      setTasks(sortedTasks)
+      const baseSettings: Settings = {
+        notificationEnabled: true,
+        autoStart: false,
+        theme: 'system',
+        textColor: '#111827',
+        isPinned: false,
+        darkMode: false,
+        backgroundColor: '',
+        backgroundOpacity: 0.94,
+        backgroundImage: '',
+        isLocked: false
+      }
+      const mergedSettings: Settings = { ...baseSettings, ...userSettings }
+      setSettings(mergedSettings)
+      setSounds(userSounds)
+
+      const nextCategories = userCategories.length > 0 ? userCategories : []
+      setCategories(nextCategories)
+      if (nextCategories.length > 0) {
+        const exists = nextCategories.some((c) => c.name === activeCategory)
+        if (!exists) setActiveCategory(nextCategories[0].name)
+      }
+    } catch (error) {
+      console.error('Failed to load data:', error)
+    }
+  }
+
+  const loadDiaries = async (pwd: string) => {
+    try {
+      const res = await window.api.getDiaries(pwd)
+      if (res.success && res.data) {
+        setDiaries(res.data)
+      }
+    } catch (error) {
+      console.error('Failed to load diaries:', error)
+    }
+  }
+
+  useEffect(() => {
+    loadData()
+  }, [])
+
+  useEffect(() => {
+    const unlock = async () => {
+      const AudioContextCtor = (window.AudioContext || (window as any).webkitAudioContext) as
+        | typeof AudioContext
+        | undefined
+      if (AudioContextCtor) {
+        if (!reminderAudioContextRef.current) {
+          reminderAudioContextRef.current = new AudioContextCtor()
+        }
+        const ctx = reminderAudioContextRef.current
+        if (ctx.state === 'suspended') {
+          try {
+            await ctx.resume()
+          } catch {
+            // ignore
+          }
+        }
+      }
+    }
+
+    window.addEventListener('pointerdown', unlock, { once: true })
+    return () => window.removeEventListener('pointerdown', unlock)
+  }, [])
+
+  useEffect(() => {
+    const unsubscribe = window.api.onReminder(async (payload) => {
+      if (payload.soundId) {
+        await playImportedSound(payload.soundId)
+        return
+      }
+
+      if (payload.soundUrl?.startsWith('builtin:')) {
+        await playBuiltinSound(payload.soundUrl)
+        return
+      }
+
+      if (payload.soundUrl) {
+        const audio = reminderAudioRef.current
+        if (!audio) return
+        audio.pause()
+        audio.currentTime = 0
+        audio.src = payload.soundUrl
+        try {
+          await audio.play()
+        } catch {
+          // ignore
+        }
+      }
+    })
+
+    return () => {
+      unsubscribe?.()
+    }
+  }, [])
+
+  useEffect(() => {
+    if (currentPassword) {
+      loadDiaries(currentPassword)
+    }
+  }, [currentPassword])
+
+  // --- Settings Actions ---
+  const handleTextColorChange = async (hex: string) => {
+    setSettings((prev) => ({ ...prev, textColor: hex }))
+    await window.api.updateSettings({ textColor: hex })
+  }
+
+  const handlePinnedChange = async (checked: boolean) => {
+    setSettings((prev) => ({ ...prev, isPinned: checked }))
+    await window.api.updateSettings({ isPinned: checked })
+    message.info(checked ? '已开启固定桌面模式（重启应用生效以隐藏边框）' : '已关闭固定桌面模式')
+  }
+
+  const handleLockToggle = async () => {
+    const next = !settings.isLocked
+    setSettings((prev) => ({ ...prev, isLocked: next, isPinned: next ? true : prev.isPinned }))
+    await window.api.updateSettings({ isLocked: next, isPinned: next ? true : undefined })
+    message.info(next ? '已锁定窗口' : '已解锁窗口')
+  }
+
+  const handleDarkModeChange = async (checked: boolean) => {
+    setSettings((prev) => ({ ...prev, darkMode: checked }))
+    await window.api.updateSettings({ darkMode: checked })
+  }
+
+  const handleBackgroundColorChange = async (hex: string) => {
+    setSettings((prev) => ({ ...prev, backgroundColor: hex }))
+    await window.api.updateSettings({ backgroundColor: hex })
+  }
+
+  const handleBackgroundOpacityChange = async (value: number | number[]) => {
+    const raw = Array.isArray(value) ? value[0] : value
+    const next = Math.min(1, Math.max(0, raw))
+    setSettings((prev) => ({ ...prev, backgroundOpacity: next }))
+    await window.api.updateSettings({ backgroundOpacity: next })
+  }
+
+  const handleBackgroundImageUpload = async (file: File) => {
+    const reader = new FileReader()
+    reader.onload = (e) => {
+      const img = new Image()
+      img.onload = async () => {
+        const canvas = document.createElement('canvas')
+        const ctx = canvas.getContext('2d')
+        if (!ctx) return
+
+        const MAX_WIDTH = 1920
+        const MAX_HEIGHT = 1080
+        let width = img.width
+        let height = img.height
+
+        if (width > height) {
+          if (width > MAX_WIDTH) {
+            height *= MAX_WIDTH / width
+            width = MAX_WIDTH
+          }
+        } else {
+          if (height > MAX_HEIGHT) {
+            width *= MAX_HEIGHT / height
+            height = MAX_HEIGHT
+          }
+        }
+
+        canvas.width = width
+        canvas.height = height
+        ctx.drawImage(img, 0, 0, width, height)
+
+        const base64 = canvas.toDataURL('image/jpeg', 0.8)
+        setSettings((prev) => ({ ...prev, backgroundImage: base64 }))
+        await window.api.updateSettings({ backgroundImage: base64 })
+      }
+      img.src = e.target?.result as string
+    }
+    reader.readAsDataURL(file)
+    return false
+  }
+
+  const handleRemoveBackgroundImage = async () => {
+    setSettings((prev) => ({ ...prev, backgroundImage: '' }))
+    await window.api.updateSettings({ backgroundImage: '' })
+  }
+
+  const handlePickAndImportSound = async () => {
+    const sourcePath = await window.api.pickSoundFile()
+    if (!sourcePath) return
+
+    try {
+      await window.api.importSound({ sourcePath })
+      message.success('铃声已导入')
+      const next = await window.api.getSounds()
+      setSounds(next)
+    } catch {
+      message.error('导入失败')
+    }
+  }
+
+  const handleDeleteSound = async (id: string) => {
+    const ok = await window.api.deleteSound(id)
+    if (ok) {
+      message.success('已删除铃声')
+      const next = await window.api.getSounds()
+      setSounds(next)
+    }
+  }
+
+  const handleAddCategory = async () => {
+    const name = newCategoryName.trim()
+    if (!name) return
+
+    try {
+      await window.api.addCategory({ name })
+      setNewCategoryName('')
+      const next = await window.api.getCategories()
+      setCategories(next)
+      if (!next.some((c) => c.name === activeCategory) && next.length > 0) {
+        setActiveCategory(next[0].name)
+      }
+      message.success('分类已添加')
+    } catch (e: any) {
+      message.error(e?.message || '添加失败')
+    }
+  }
+
+  const handleRenameCategory = async (category: Category) => {
+    let value = category.name
+    const modal = Modal.confirm({
+      title: '重命名分类',
+      okText: '确定',
+      cancelText: '取消',
+      content: (
+        <Input
+          defaultValue={category.name}
+          onChange={(e) => {
+            value = e.target.value
+          }}
+        />
+      ),
+      onOk: async () => {
+        const nextName = value.trim()
+        if (!nextName) return
+        await window.api.renameCategory({ id: category.id, name: nextName })
+        const next = await window.api.getCategories()
+        setCategories(next)
+        if (activeCategory === category.name) setActiveCategory(nextName)
+        message.success('已重命名')
+      }
+    })
+    return modal
+  }
+
+  const handleDeleteCategory = async (category: Category) => {
+    try {
+      await window.api.deleteCategory(category.id)
+      const next = await window.api.getCategories()
+      setCategories(next)
+      if (!next.some((c) => c.name === activeCategory) && next.length > 0) {
+        setActiveCategory(next[0].name)
+      }
+      message.success('分类已删除')
+    } catch (e: any) {
+      if (e?.message === 'Category has diaries') {
+        message.error('该分类下已有日记，暂不允许删除')
+        return
+      }
+      if (e?.message === 'Cannot delete last category') {
+        message.error('至少保留一个分类')
+        return
+      }
+      message.error(e?.message || '删除失败')
+    }
+  }
+
+  // --- Task Actions ---
+  const handleAddTask = () => {
+    setEditingTask(null)
+    setInitialDate(null)
+    setIsModalOpen(true)
+  }
+
+  const handleEditTask = (task: Task) => {
+    setEditingTask(task)
+    setInitialDate(null)
+    setIsModalOpen(true)
+  }
+
+  const handleSaveTask = async (values: CreateTaskDTO) => {
+    try {
+      const normalizedValues: CreateTaskDTO = {
+        ...values,
+        category: values.category ? values.category : activeCategory
+      }
+      if (editingTask) {
+        await window.api.updateTask(editingTask.id, normalizedValues)
+        message.success('任务更新成功')
+      } else {
+        await window.api.addTask(normalizedValues)
+        message.success('任务创建成功')
+      }
+      setIsModalOpen(false)
+      loadData()
+    } catch (error) {
+      console.error('Failed to save task:', error)
+      message.error('保存失败')
+    }
+  }
+
+  const handleDeleteTask = async (id: string) => {
+    try {
+      await window.api.deleteTask(id)
+      message.success('任务已删除')
+      loadData()
+    } catch (error) {
+      console.error('Failed to delete task:', error)
+      message.error('删除失败')
+    }
+  }
+
+  const handleToggleComplete = async (task: Task) => {
+    try {
+      await window.api.updateTask(task.id, { isCompleted: !task.isCompleted })
+      loadData()
+    } catch (error) {
+      console.error('Failed to toggle task:', error)
+      message.error('操作失败')
+    }
+  }
+
+  const handleDateSelect = (date: dayjs.Dayjs) => {
+    const modal = Modal.confirm({
+      title: `操作选择 - ${date.format('YYYY-MM-DD')}`,
+      okButtonProps: { style: { display: 'none' } },
+      cancelText: '取消',
+      content: (
+        <div className="flex flex-col gap-2">
+          <Button
+            type="primary"
+            icon={<BookOutlined />}
+            onClick={() => {
+              modal.destroy()
+              handleOpenDiary(date)
+            }}
+          >
+            写日记/查看日记
+          </Button>
+          <Button
+            icon={<PlusOutlined />}
+            onClick={() => {
+              modal.destroy()
+              setInitialDate(date)
+              setEditingTask(null)
+              setIsModalOpen(true)
+            }}
+          >
+            新建任务
+          </Button>
+        </div>
+      )
+    })
+  }
+
+  const handleOpenDiary = async (date: dayjs.Dayjs) => {
+    setEditingDiaryDate(date)
+    setEditingDiaryCategory(activeCategory)
+
+    if (!currentPassword) {
+      setIsPasswordModalVisible(true)
+      return
+    }
+
+    await openDiaryEditorWithPassword(date, activeCategory, currentPassword)
+  }
+
+  const openDiaryEditorWithPassword = async (
+    date: dayjs.Dayjs,
+    category: string,
+    pwd: string
+  ) => {
+    try {
+      const res = await window.api.getDiaryByDate(date.format('YYYY-MM-DD'), category, pwd)
+      if (res.success) {
+        setCurrentDiaryData(res.data)
+        setIsDiaryEditorVisible(true)
+      } else {
+        message.error(res.error || '验证失败或读取错误')
+        setCurrentPassword(null)
+      }
+    } catch {
+      message.error('读取日记失败')
+    }
+  }
+
+  const handlePasswordSuccess = (pwd: string) => {
+    setCurrentPassword(pwd)
+    setIsPasswordModalVisible(false)
+    if (editingDiaryDate) {
+      openDiaryEditorWithPassword(editingDiaryDate, editingDiaryCategory, pwd)
+    }
+  }
+
+  const handleDiarySave = () => {
+    setIsDiaryEditorVisible(false)
+    if (currentPassword) {
+      loadDiaries(currentPassword)
+    }
+  }
+
+  // The header uses className="drag-region" for native Electron dragging
+
+  const handleResizeStart = (direction: string) => (e: React.PointerEvent) => {
+    e.preventDefault()
+    e.stopPropagation()
+    if (settings.isLocked) return
+    const target = e.target as Element
+    target.setPointerCapture(e.pointerId)
+
+    const startX = e.screenX
+    const startY = e.screenY
+    const startWindowX = window.screenX
+    const startWindowY = window.screenY
+    const startWidth = window.outerWidth
+    const startHeight = window.outerHeight
+
+    let frameId: number | null = null
+
+    const handlePointerMove = (moveEvent: PointerEvent) => {
+      if (frameId) cancelAnimationFrame(frameId)
+
+      frameId = requestAnimationFrame(() => {
+        const deltaX = moveEvent.screenX - startX
+        const deltaY = moveEvent.screenY - startY
+
+        let newX = startWindowX
+        let newY = startWindowY
+        let newWidth = startWidth
+        let newHeight = startHeight
+
+        if (direction.includes('e')) newWidth = startWidth + deltaX
+        if (direction.includes('w')) {
+          newWidth = startWidth - deltaX
+          newX = startWindowX + deltaX
+        }
+        if (direction.includes('s')) newHeight = startHeight + deltaY
+        if (direction.includes('n')) {
+          newHeight = startHeight - deltaY
+          newY = startWindowY + deltaY
+        }
+
+        if (newWidth < 350) {
+          if (direction.includes('w')) newX = startWindowX + (startWidth - 350)
+          newWidth = 350
+        }
+        if (newHeight < 400) {
+          if (direction.includes('n')) newY = startWindowY + (startHeight - 400)
+          newHeight = 400
+        }
+
+        window.api.setBounds({
+          x: Math.round(newX),
+          y: Math.round(newY),
+          width: Math.round(newWidth),
+          height: Math.round(newHeight)
+        })
+      })
+    }
+
+    const handlePointerUp = (upEvent: PointerEvent) => {
+      target.releasePointerCapture(upEvent.pointerId)
+      if (frameId) cancelAnimationFrame(frameId)
+      document.removeEventListener('pointermove', handlePointerMove)
+      document.removeEventListener('pointerup', handlePointerUp)
+    }
+
+    document.addEventListener('pointermove', handlePointerMove)
+    document.addEventListener('pointerup', handlePointerUp)
+  }
+
+  const defaultCategoryName = categories[0]?.name || '生活'
+  const scopedTasks = tasks.filter((t) => (t.category ?? defaultCategoryName) === activeCategory)
+  const scopedDiaries = diaries.filter((d) => d.category === activeCategory)
+  const todoTasks = scopedTasks.filter((t) => !t.isCompleted)
+  const completedTasks = scopedTasks.filter((t) => t.isCompleted)
+
+  const items = [
+    {
+      key: 'todo',
+      label: (
+        <span>
+          <UnorderedListOutlined />
+          待办任务 ({todoTasks.length})
+        </span>
+      ),
+      children:
+        todoTasks.length > 0 ? (
+          <TaskList
+            tasks={todoTasks}
+            onToggleComplete={handleToggleComplete}
+            onDelete={handleDeleteTask}
+            onEdit={handleEditTask}
+          />
+        ) : (
+          <Empty description="太棒了，所有任务都已完成！" image={Empty.PRESENTED_IMAGE_SIMPLE} />
+        )
+    },
+    {
+      key: 'calendar',
+      label: (
+        <span>
+          <CalendarOutlined />
+          日历视图
+        </span>
+      ),
+      children: (
+        <TaskCalendar
+          tasks={scopedTasks}
+          diaries={scopedDiaries}
+          onSelectDate={handleDateSelect}
+          onEditTask={handleEditTask}
+          onOpenDiary={handleOpenDiary}
+        />
+      )
+    },
+    {
+      key: 'completed',
+      label: (
+        <span>
+          <CheckSquareOutlined />
+          已完成 ({completedTasks.length})
+        </span>
+      ),
+      children:
+        completedTasks.length > 0 ? (
+          <TaskList
+            tasks={completedTasks}
+            onToggleComplete={handleToggleComplete}
+            onDelete={handleDeleteTask}
+            onEdit={handleEditTask}
+          />
+        ) : (
+          <Empty description="暂无已完成任务" image={Empty.PRESENTED_IMAGE_SIMPLE} />
+        )
+    }
+  ]
+  const isDiaryMode = isDiaryEditorVisible && editingDiaryDate && currentPassword
+  const effectiveTextColor = settings.textColor ?? (settings.darkMode ? '#e2e8f0' : '#111827')
+
+  return (
+    <div
+      className={clsx('h-screen w-screen flex flex-col relative', {
+        'dark-mode': settings.darkMode
+      })}
+    >
+      <div
+        className="app-container flex flex-col h-full w-full"
+        style={
+          {
+            ['--text-color' as any]: effectiveTextColor,
+            ['--app-bg-color' as any]:
+              settings.backgroundColor || (settings.darkMode ? '#0f172a' : '#ffffff'),
+            ['--app-bg-opacity' as any]: String(
+              settings.backgroundOpacity !== undefined ? settings.backgroundOpacity : 0.94
+            ),
+            ['--app-bg-image' as any]: settings.backgroundImage
+              ? `url(${settings.backgroundImage})`
+              : 'none'
+          } as React.CSSProperties
+        }
+      >
+        <audio ref={reminderAudioRef} preload="auto" />
+        <div className="app-content flex flex-col h-full w-full">
+          {/* Header - Drag Region */}
+          <div
+            className={clsx('flex-shrink-0 w-full px-6 pt-3 pb-2 z-50 relative', {
+              'drag-region cursor-move': !settings.isLocked
+            })}
+          >
+            <div className="flex flex-col gap-2">
+              <div className="flex items-center justify-between">
+                <div className="no-drag" onPointerDown={(e) => e.stopPropagation()}>
+                  <Segmented
+                  value={activeCategory}
+                  onChange={(v) => setActiveCategory(v as string)}
+                  disabled={Boolean(isDiaryMode)}
+                  options={
+                    categories.length > 0
+                      ? categories.map((c) => ({ label: c.name, value: c.name }))
+                      : [
+                          { label: '生活', value: '生活' },
+                          { label: '工作', value: '工作' },
+                          { label: '学习', value: '学习' }
+                        ]
+                  }
+                />
+                </div>
+
+                <div
+                  className="no-drag flex items-center gap-1"
+                  onPointerDown={(e) => e.stopPropagation()}
+                >
+                  <Button
+                    type="text"
+                    icon={settings.isLocked ? <LockOutlined /> : <UnlockOutlined />}
+                    onClick={handleLockToggle}
+                  />
+                  <Button
+                    type="text"
+                    icon={<SettingOutlined />}
+                    onClick={() => setIsSettingsOpen(true)}
+                  />
+                </div>
+              </div>
+
+              <div
+                className="flex justify-center gap-4 no-drag"
+                onPointerDown={(e) => e.stopPropagation()}
+              >
+                <Button
+                  type="text"
+                  icon={<BookOutlined />}
+                  onClick={() => handleOpenDiary(dayjs())}
+                >
+                  写今日日记
+                </Button>
+                <Button type="primary" icon={<PlusOutlined />} onClick={handleAddTask}>
+                  新建任务
+                </Button>
+              </div>
+            </div>
+          </div>
+
+          {/* Scrollable Content */}
+          <div className="flex-1 w-full relative overflow-hidden">
+            <Content className="h-full w-full p-6 content-scroll-area custom-scrollbar">
+              {isDiaryMode ? (
+                <DiaryEditor
+                  date={editingDiaryDate}
+                  initialData={currentDiaryData}
+                  defaultCategory={activeCategory}
+                  categories={categories.map((c) => c.name)}
+                  password={currentPassword}
+                  onSave={handleDiarySave}
+                  onCancel={() => setIsDiaryEditorVisible(false)}
+                />
+              ) : (
+                <div className="max-w-5xl mx-auto h-full">
+                  <Tabs
+                    activeKey={activeTab}
+                    onChange={setActiveTab}
+                    items={items}
+                    type="card"
+                    className="custom-tabs h-full"
+                    destroyInactiveTabPane={false}
+                  />
+                </div>
+              )}
+            </Content>
+          </div>
+
+        {!settings.isLocked && (
+          <>
+            <div
+              className="fixed top-2 left-2 right-2 h-3 cursor-n-resize z-[9999] hover:bg-blue-500/20 transition-colors"
+              style={
+                {
+                  WebkitAppRegion: 'no-drag',
+                  backgroundColor: 'rgba(255,255,255,0.01)'
+                } as React.CSSProperties
+              }
+              onPointerDown={handleResizeStart('n')}
+            />
+            <div
+              className="fixed bottom-2 left-2 right-2 h-3 cursor-s-resize z-[9999] hover:bg-blue-500/20 transition-colors"
+              style={
+                {
+                  WebkitAppRegion: 'no-drag',
+                  backgroundColor: 'rgba(255,255,255,0.01)'
+                } as React.CSSProperties
+              }
+              onPointerDown={handleResizeStart('s')}
+            />
+            <div
+              className="fixed top-2 bottom-2 left-2 w-3 cursor-w-resize z-[9999] hover:bg-blue-500/20 transition-colors"
+              style={
+                {
+                  WebkitAppRegion: 'no-drag',
+                  backgroundColor: 'rgba(255,255,255,0.01)'
+                } as React.CSSProperties
+              }
+              onPointerDown={handleResizeStart('w')}
+            />
+            <div
+              className="fixed top-2 bottom-2 right-2 w-3 cursor-e-resize z-[9999] hover:bg-blue-500/20 transition-colors"
+              style={
+                {
+                  WebkitAppRegion: 'no-drag',
+                  backgroundColor: 'rgba(255,255,255,0.01)'
+                } as React.CSSProperties
+              }
+              onPointerDown={handleResizeStart('e')}
+            />
+            <div
+              className="fixed top-2 left-2 w-6 h-6 cursor-nw-resize z-[9999] hover:bg-blue-500/20 transition-colors"
+              style={
+                {
+                  WebkitAppRegion: 'no-drag',
+                  backgroundColor: 'rgba(255,255,255,0.01)'
+                } as React.CSSProperties
+              }
+              onPointerDown={handleResizeStart('nw')}
+            />
+            <div
+              className="fixed top-2 right-2 w-6 h-6 cursor-ne-resize z-[9999] hover:bg-blue-500/20 transition-colors"
+              style={
+                {
+                  WebkitAppRegion: 'no-drag',
+                  backgroundColor: 'rgba(255,255,255,0.01)'
+                } as React.CSSProperties
+              }
+              onPointerDown={handleResizeStart('ne')}
+            />
+            <div
+              className="fixed bottom-2 left-2 w-6 h-6 cursor-sw-resize z-[9999] hover:bg-blue-500/20 transition-colors"
+              style={
+                {
+                  WebkitAppRegion: 'no-drag',
+                  backgroundColor: 'rgba(255,255,255,0.01)'
+                } as React.CSSProperties
+              }
+              onPointerDown={handleResizeStart('sw')}
+            />
+            <div
+              className="fixed bottom-2 right-2 w-6 h-6 cursor-se-resize z-[9999] hover:bg-blue-500/20 transition-colors"
+              style={
+                {
+                  WebkitAppRegion: 'no-drag',
+                  backgroundColor: 'rgba(255,255,255,0.01)'
+                } as React.CSSProperties
+              }
+              onPointerDown={handleResizeStart('se')}
+            />
+            <div className="fixed bottom-2 right-2 w-6 h-6 pointer-events-none z-[9998] flex items-end justify-end">
+              <ExpandAltOutlined
+                style={{
+                  fontSize: '14px',
+                  transform: 'rotate(90deg)',
+                  color: 'rgba(148,163,184,0.75)'
+                }}
+              />
+            </div>
+          </>
+        )}
+        </div>
+      </div>
+
+      {/* Modals */}
+      <Modal
+        title="应用设置"
+        open={isSettingsOpen}
+        onCancel={() => setIsSettingsOpen(false)}
+        footer={null}
+        width={400}
+        zIndex={1001}
+      >
+        <Form layout="vertical" className="mt-4">
+          <Form.Item label="字体颜色">
+            <ColorPicker
+              value={settings.textColor ?? effectiveTextColor}
+              onChange={(value) =>
+                setSettings((prev) => ({ ...prev, textColor: value.toHexString() }))
+              }
+              onChangeComplete={(value) => handleTextColorChange(value.toHexString())}
+              showText
+            />
+          </Form.Item>
+
+          <Form.Item label="背景颜色">
+            <ColorPicker
+              value={settings.backgroundColor || (settings.darkMode ? '#0f172a' : '#ffffff')}
+              onChange={(value) =>
+                setSettings((prev) => ({ ...prev, backgroundColor: value.toHexString() }))
+              }
+              onChangeComplete={(value) => handleBackgroundColorChange(value.toHexString())}
+              showText
+            />
+          </Form.Item>
+
+          <Form.Item label="背景透明度">
+            <Slider
+              min={0}
+              max={1}
+              step={0.01}
+              value={settings.backgroundOpacity !== undefined ? settings.backgroundOpacity : 0.94}
+              onChange={handleBackgroundOpacityChange}
+              tooltip={{ formatter: (value) => `${Math.round((value || 0) * 100)}%` }}
+            />
+          </Form.Item>
+
+          <Form.Item label="背景图片">
+            <div className="flex flex-col gap-2">
+              <Upload
+                accept="image/*"
+                showUploadList={false}
+                beforeUpload={handleBackgroundImageUpload}
+              >
+                <Button icon={<UploadOutlined />}>上传背景图片</Button>
+              </Upload>
+              {settings.backgroundImage && (
+                <div className="flex items-center gap-2 mt-2">
+                  <div
+                    className="w-16 h-10 rounded border border-gray-200"
+                    style={{
+                      backgroundImage: `url(${settings.backgroundImage})`,
+                      backgroundSize: 'cover',
+                      backgroundPosition: 'center'
+                    }}
+                  />
+                  <Button
+                    type="text"
+                    danger
+                    icon={<DeleteOutlined />}
+                    onClick={handleRemoveBackgroundImage}
+                  >
+                    移除图片
+                  </Button>
+                </div>
+              )}
+            </div>
+          </Form.Item>
+
+          <Form.Item label="固定在桌面底层" tooltip="开启后窗口将失去边框并贴在桌面底层">
+            <Switch checked={settings.isPinned} onChange={handlePinnedChange} />
+          </Form.Item>
+
+          <Form.Item label="深色模式" tooltip="开启深色模式（此设置会改变默认背景和字体颜色）">
+            <Switch
+              checked={settings.darkMode}
+              onChange={handleDarkModeChange}
+              checkedChildren="开启"
+              unCheckedChildren="关闭"
+            />
+          </Form.Item>
+
+          <Form.Item label="通知测试" tooltip="用于验证系统通知权限是否正常">
+            <Button
+              onClick={async () => {
+                const ok = await window.api.testNotification()
+                if (ok) message.success('已发送测试提醒')
+              }}
+            >
+              发送测试提醒
+            </Button>
+          </Form.Item>
+
+          <Form.Item label="铃声管理" tooltip="导入音频文件后，可在任务里选择铃声">
+            <div className="flex flex-col gap-2">
+              <Button icon={<UploadOutlined />} onClick={handlePickAndImportSound}>
+                导入铃声
+              </Button>
+              {sounds.length > 0 ? (
+                <div className="flex flex-col gap-2">
+                  {sounds.map((s) => (
+                    <div key={s.id} className="flex items-center justify-between gap-2">
+                      <div className="truncate">{s.name}</div>
+                      {s.fileName.startsWith('builtin:') ? (
+                        <div className="text-sm text-gray-500">内置</div>
+                      ) : (
+                        <Button
+                          type="text"
+                          danger
+                          icon={<DeleteOutlined />}
+                          onClick={() => handleDeleteSound(s.id)}
+                        >
+                          删除
+                        </Button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <div className="text-sm text-gray-500">暂无铃声</div>
+              )}
+            </div>
+          </Form.Item>
+
+          <Form.Item label="分类管理" tooltip="添加/重命名/删除分类（删除前需确保该分类无日记）">
+            <div className="flex flex-col gap-3">
+              <div className="flex gap-2">
+                <Input
+                  value={newCategoryName}
+                  onChange={(e) => setNewCategoryName(e.target.value)}
+                  placeholder="输入新分类名称"
+                />
+                <Button type="primary" onClick={handleAddCategory}>
+                  添加
+                </Button>
+              </div>
+
+              {categories.length > 0 ? (
+                <div className="flex flex-col gap-2">
+                  {categories.map((c) => (
+                    <div key={c.id} className="flex items-center justify-between gap-2">
+                      <div className="truncate">{c.name}</div>
+                      <div className="flex gap-2">
+                        <Button type="text" onClick={() => handleRenameCategory(c)}>
+                          重命名
+                        </Button>
+                        <Button type="text" danger onClick={() => handleDeleteCategory(c)}>
+                          删除
+                        </Button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <div className="text-sm text-gray-500">暂无分类</div>
+              )}
+            </div>
+          </Form.Item>
+        </Form>
+      </Modal>
+
+      <TaskForm
+        visible={isModalOpen}
+        onCancel={() => setIsModalOpen(false)}
+        onOk={handleSaveTask}
+        initialValues={editingTask}
+        initialDate={initialDate}
+        defaultCategory={activeCategory}
+        categories={categories.map((c) => c.name)}
+        sounds={sounds}
+      />
+
+      <PasswordModal
+        visible={isPasswordModalVisible}
+        onCancel={() => setIsPasswordModalVisible(false)}
+        onSuccess={handlePasswordSuccess}
+      />
+    </div>
+  )
+}
+
+export default App

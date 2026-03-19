@@ -1,0 +1,18 @@
+node_modules
+dist
+out
+.vite/
+.vite-electron/
+.vite-electron-builder/
+.DS_Store
+.eslintcache
+*.log*
+
+# local user data (lowdb)
+resources/tasks.json
+
+# imported sounds
+resources/sounds/
+
+# electron-builder cache
+build-cache/
