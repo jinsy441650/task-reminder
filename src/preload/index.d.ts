@@ -7,7 +7,10 @@ import {
   CreateDiaryDTO,
   Settings,
   Sound,
-  Category
+  Category,
+  DataTransferResult,
+  DataExportRequest,
+  DataImportRequest
 } from '../shared/types'
 
 declare global {
@@ -19,6 +22,9 @@ declare global {
       moveWindowDelta: (x: number, y: number) => Promise<void>
       resizeWindowDelta: (width: number, height: number) => Promise<void>
       setBounds: (bounds: Partial<Electron.Rectangle>) => Promise<void>
+      minimizeWindow: () => Promise<void>
+      toggleMaximizeWindow: () => Promise<boolean>
+      isWindowMaximized: () => Promise<boolean>
 
       getSettings: () => Promise<Settings>
       updateSettings: (updates: Partial<Settings>) => Promise<Settings>
@@ -35,6 +41,8 @@ declare global {
       importSound: (payload: { sourcePath: string; name?: string }) => Promise<Sound>
       deleteSound: (id: string) => Promise<boolean>
       readSound: (id: string) => Promise<{ mime: string; dataBase64: string } | null>
+      exportData: (payload: DataExportRequest) => Promise<DataTransferResult>
+      importData: (payload?: DataImportRequest) => Promise<DataTransferResult>
 
       onReminder: (
         callback: (payload: {

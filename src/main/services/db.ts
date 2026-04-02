@@ -12,7 +12,14 @@ import {
   Settings,
   Sound
 } from '../../shared/types'
-import { randomUUID, createHash } from 'crypto'
+import {
+  randomUUID,
+  createHash,
+  createCipheriv,
+  createDecipheriv,
+  randomBytes,
+  scryptSync
+} from 'crypto'
 
 const BUILTIN_SOUNDS: Sound[] = [
   { id: 'builtin-1', name: '提示音 1', fileName: 'builtin:1', createdAt: 'builtin' },
@@ -28,6 +35,14 @@ const DEFAULT_CATEGORIES = [
   { name: '学习', color: '#a855f7' }
 ]
 
+const DEFAULT_SETTINGS: Settings = {
+  notificationEnabled: true,
+  autoStart: false,
+  theme: 'system',
+  isLocked: false
+}
+const DIARY_ENCRYPTION_PREFIX = 'encv1'
+
 // Simple hash function for password (in a real app, use bcrypt/scrypt)
 function hashPassword(password: string): string {
   return createHash('sha256').update(password).digest('hex')
@@ -36,6 +51,86 @@ function hashPassword(password: string): string {
 class DatabaseService {
   private db: Low<DatabaseSchema> | null = null
   private storageDir: string | null = null
+
+  private buildDefaultData(): DatabaseSchema {
+    return {
+      tasks: [],
+      categories: [],
+      settings: { ...DEFAULT_SETTINGS },
+      diaries: [],
+      sounds: []
+    }
+  }
+
+  private normalizeDatabaseData(rawData: Partial<DatabaseSchema> | undefined): DatabaseSchema {
+    const defaultData = this.buildDefaultData()
+    const normalized: DatabaseSchema = {
+      tasks: Array.isArray(rawData?.tasks) ? rawData.tasks : [],
+      categories: Array.isArray(rawData?.categories) ? rawData.categories : [],
+      settings: {
+        ...defaultData.settings,
+        ...(rawData?.settings || {})
+      },
+      diaries: Array.isArray(rawData?.diaries) ? rawData.diaries : [],
+      sounds: Array.isArray(rawData?.sounds) ? rawData.sounds : []
+    }
+
+    if (normalized.categories.length === 0) {
+      normalized.categories = DEFAULT_CATEGORIES.map((c) => ({
+        id: randomUUID(),
+        name: c.name,
+        color: c.color
+      }))
+    }
+
+    const existingBuiltinIds = new Set(
+      normalized.sounds.filter((s) => s.fileName.startsWith('builtin:')).map((s) => s.id)
+    )
+    const missing = BUILTIN_SOUNDS.filter((s) => !existingBuiltinIds.has(s.id))
+    if (missing.length > 0) {
+      normalized.sounds = [...missing, ...normalized.sounds]
+    }
+
+    return normalized
+  }
+
+  private encryptDiaryContent(content: string, password: string): string {
+    const salt = randomBytes(16)
+    const iv = randomBytes(12)
+    const key = scryptSync(password, salt, 32)
+    const cipher = createCipheriv('aes-256-gcm', key, iv)
+    const encrypted = Buffer.concat([cipher.update(content, 'utf8'), cipher.final()])
+    const tag = cipher.getAuthTag()
+    return `${DIARY_ENCRYPTION_PREFIX}:${salt.toString('base64')}:${iv.toString('base64')}:${tag.toString('base64')}:${encrypted.toString('base64')}`
+  }
+
+  private decryptDiaryContent(content: string, password: string): string {
+    if (!content.startsWith(`${DIARY_ENCRYPTION_PREFIX}:`)) return content
+    const parts = content.split(':')
+    if (parts.length !== 5) throw new Error('Invalid encrypted diary payload')
+    const [, saltBase64, ivBase64, tagBase64, encryptedBase64] = parts
+    const salt = Buffer.from(saltBase64, 'base64')
+    const iv = Buffer.from(ivBase64, 'base64')
+    const tag = Buffer.from(tagBase64, 'base64')
+    const encrypted = Buffer.from(encryptedBase64, 'base64')
+    const key = scryptSync(password, salt, 32)
+    const decipher = createDecipheriv('aes-256-gcm', key, iv)
+    decipher.setAuthTag(tag)
+    return Buffer.concat([decipher.update(encrypted), decipher.final()]).toString('utf8')
+  }
+
+  private upgradeLegacyDiaryEncryption(password: string): void {
+    if (!this.db) return
+    let changed = false
+    this.db.data.diaries = this.db.data.diaries.map((d) => {
+      if (d.content.startsWith(`${DIARY_ENCRYPTION_PREFIX}:`)) return d
+      changed = true
+      return { ...d, content: this.encryptDiaryContent(d.content, password) }
+    })
+    if (changed) {
+      void this.db.write()
+    }
+  }
 
   async init() {
     // In dev mode, use a local file in the project directory to avoid sandbox permission issues
@@ -52,47 +147,25 @@ class DatabaseService {
     const file = path.join(userDataPath, 'tasks.json')
     const adapter = new JSONFile<DatabaseSchema>(file)
 
-    // Set default data
-    const defaultData: DatabaseSchema = {
-      tasks: [],
-      categories: [],
-      settings: {
-        notificationEnabled: true,
-        autoStart: false,
-        theme: 'system',
-        isLocked: false
-      },
-      diaries: [],
-      sounds: []
-    }
+    const defaultData = this.buildDefaultData()
 
     this.db = new Low(adapter, defaultData)
     await this.db.read()
-
-    // Ensure data exists (in case file was empty)
-    this.db.data ||= defaultData
-    if (!this.db.data.diaries) this.db.data.diaries = []
-    if (!this.db.data.sounds) this.db.data.sounds = []
-
-    if (!this.db.data.categories) this.db.data.categories = []
-
-    if (this.db.data.categories.length === 0) {
-      this.db.data.categories = DEFAULT_CATEGORIES.map((c) => ({
-        id: randomUUID(),
-        name: c.name,
-        color: c.color
-      }))
-    }
-
-    const existingBuiltinIds = new Set(
-      this.db.data.sounds.filter((s) => s.fileName.startsWith('builtin:')).map((s) => s.id)
-    )
-    const missing = BUILTIN_SOUNDS.filter((s) => !existingBuiltinIds.has(s.id))
-    if (missing.length > 0) {
-      this.db.data.sounds.unshift(...missing)
-    }
+    this.db.data = this.normalizeDatabaseData(this.db.data)
 
     await this.db.write()
+  }
+
+  getDatabaseSnapshot(): DatabaseSchema {
+    if (!this.db) throw new Error('DB not initialized')
+    return JSON.parse(JSON.stringify(this.db.data)) as DatabaseSchema
+  }
+
+  async replaceDatabase(data: Partial<DatabaseSchema>): Promise<DatabaseSchema> {
+    if (!this.db) throw new Error('DB not initialized')
+    this.db.data = this.normalizeDatabaseData(data)
+    await this.db.write()
+    return this.getDatabaseSnapshot()
   }
 
   // --- Categories ---
@@ -277,7 +350,11 @@ class DatabaseService {
 
   verifyDiaryPassword(password: string): boolean {
     if (!this.db?.data?.settings?.diaryPassword) return true // No password set means allowed
-    return this.db.data.settings.diaryPassword === hashPassword(password)
+    const valid = this.db.data.settings.diaryPassword === hashPassword(password)
+    if (valid) {
+      this.upgradeLegacyDiaryEncryption(password)
+    }
+    return valid
   }
 
   async setDiaryPassword(password: string): Promise<boolean> {
@@ -292,14 +369,27 @@ class DatabaseService {
     if (!this.verifyDiaryPassword(password)) {
       throw new Error('Incorrect password')
     }
-    return this.db?.data?.diaries || []
+    const diaries = this.db?.data?.diaries || []
+    return diaries.map((d) => {
+      try {
+        return { ...d, content: this.decryptDiaryContent(d.content, password) }
+      } catch {
+        throw new Error('Incorrect password')
+      }
+    })
   }
 
   getDiaryByDate(date: string, category: string, password: string): Diary | undefined {
     if (!this.verifyDiaryPassword(password)) {
       throw new Error('Incorrect password')
     }
-    return this.db?.data?.diaries.find((d) => d.date === date && d.category === category)
+    const diary = this.db?.data?.diaries.find((d) => d.date === date && d.category === category)
+    if (!diary) return undefined
+    try {
+      return { ...diary, content: this.decryptDiaryContent(diary.content, password) }
+    } catch {
+      throw new Error('Incorrect password')
+    }
   }
 
   async saveDiary(diaryData: CreateDiaryDTO, password: string): Promise<Diary> {
@@ -312,28 +402,29 @@ class DatabaseService {
       (d) => d.date === diaryData.date && d.category === diaryData.category
     )
     const now = new Date().toISOString()
+    const encryptedContent = this.encryptDiaryContent(diaryData.content, password)
 
     if (existingIndex >= 0) {
-      // Update existing diary for that date
       const updatedDiary = {
         ...this.db.data.diaries[existingIndex],
         ...diaryData,
+        content: encryptedContent,
         updatedAt: now
       }
       this.db.data.diaries[existingIndex] = updatedDiary
       await this.db.write()
-      return updatedDiary
+      return { ...updatedDiary, content: diaryData.content }
     } else {
-      // Create new diary
       const newDiary: Diary = {
         id: randomUUID(),
         ...diaryData,
+        content: encryptedContent,
         createdAt: now,
         updatedAt: now
       }
       this.db.data.diaries.push(newDiary)
       await this.db.write()
-      return newDiary
+      return { ...newDiary, content: diaryData.content }
     }
   }
 

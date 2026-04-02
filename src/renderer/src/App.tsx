@@ -11,10 +11,12 @@ import {
   Segmented,
   Slider,
   Upload,
-  Input
+  Input,
+  notification
 } from 'antd'
 import {
   PlusOutlined,
+  MinusOutlined,
   UnorderedListOutlined,
   CheckSquareOutlined,
   CalendarOutlined,
@@ -63,6 +65,8 @@ function App(): React.JSX.Element {
   const [editingTask, setEditingTask] = useState<Task | null>(null)
   const [activeTab, setActiveTab] = useState('todo')
   const [initialDate, setInitialDate] = useState<dayjs.Dayjs | null>(null)
+  const [isWindowMaximized, setIsWindowMaximized] = useState(false)
+  const [focusedTaskId, setFocusedTaskId] = useState<string | null>(null)
 
   // Diary states
   const [isPasswordModalVisible, setIsPasswordModalVisible] = useState(false)
@@ -292,6 +296,14 @@ function App(): React.JSX.Element {
 
   useEffect(() => {
     const unsubscribe = window.api.onReminder(async (payload) => {
+      // 弹出前端通知
+      notification.info({
+        message: payload.title,
+        description: payload.description || '时间到了，该处理任务啦！',
+        placement: 'top',
+        duration: 0, // 设为 0 表示不自动关闭，等待用户手动确认
+      })
+
       if (payload.soundId) {
         await playImportedSound(payload.soundId)
         return
@@ -327,7 +339,57 @@ function App(): React.JSX.Element {
     }
   }, [currentPassword])
 
+  useEffect(() => {
+    const handleFocusTask = async (_: unknown, payload: { taskId: string }) => {
+      const task = await window.api.getTask(payload.taskId)
+      if (!task) return
+      const fallbackCategory = categories[0]?.name || '生活'
+      setActiveCategory(task.category ?? fallbackCategory)
+      setActiveTab(task.isCompleted ? 'completed' : 'todo')
+      setFocusedTaskId(task.id)
+    }
+
+    window.electron.ipcRenderer.on('reminder:focus-task', handleFocusTask)
+    return () => {
+      window.electron.ipcRenderer.removeListener('reminder:focus-task', handleFocusTask)
+    }
+  }, [categories])
+
+  useEffect(() => {
+    if (!focusedTaskId) return
+    const scrollToTask = () => {
+      const target = document.querySelector(`[data-task-id="${focusedTaskId}"]`)
+      if (!(target instanceof HTMLElement)) return
+      target.scrollIntoView({ behavior: 'smooth', block: 'center' })
+    }
+    const timer = window.setTimeout(scrollToTask, 120)
+    const clearTimer = window.setTimeout(() => setFocusedTaskId(null), 3500)
+    return () => {
+      window.clearTimeout(timer)
+      window.clearTimeout(clearTimer)
+    }
+  }, [focusedTaskId, activeTab, activeCategory, tasks])
+
+  useEffect(() => {
+    window.api.isWindowMaximized().then((value) => setIsWindowMaximized(value))
+
+    const handleMaximizeChange = ( _: unknown, isMaximized: boolean) => {
+      setIsWindowMaximized(isMaximized)
+    }
+
+    window.electron.ipcRenderer.on('window:maximize-change', handleMaximizeChange)
+
+    return () => {
+      window.electron.ipcRenderer.removeListener('window:maximize-change', handleMaximizeChange)
+    }
+  }, [])
+
   // --- Settings Actions ---
+  const handleAutoStartChange = async (checked: boolean) => {
+    setSettings((prev) => ({ ...prev, autoStart: checked }))
+    await window.api.updateSettings({ autoStart: checked })
+  }
+
   const handleTextColorChange = async (hex: string) => {
     setSettings((prev) => ({ ...prev, textColor: hex }))
     await window.api.updateSettings({ textColor: hex })
@@ -344,6 +406,15 @@ function App(): React.JSX.Element {
     setSettings((prev) => ({ ...prev, isLocked: next, isPinned: next ? true : prev.isPinned }))
     await window.api.updateSettings({ isLocked: next, isPinned: next ? true : undefined })
     message.info(next ? '已锁定窗口' : '已解锁窗口')
+  }
+
+  const handleWindowMinimize = () => {
+    void window.api.minimizeWindow()
+  }
+
+  const handleWindowMaximizeToggle = async () => {
+    const next = await window.api.toggleMaximizeWindow()
+    setIsWindowMaximized(next)
   }
 
   const handleDarkModeChange = async (checked: boolean) => {
@@ -429,6 +500,80 @@ function App(): React.JSX.Element {
       const next = await window.api.getSounds()
       setSounds(next)
     }
+  }
+
+  const requestTransferPassword = (title: string, needConfirm: boolean): Promise<string | null> => {
+    return new Promise((resolve) => {
+      let password = ''
+      let confirmPassword = ''
+      Modal.confirm({
+        title,
+        okText: '确定',
+        cancelText: '取消',
+        content: (
+          <div className="flex flex-col gap-3 mt-3">
+            <Input.Password
+              placeholder="请输入密码"
+              onChange={(e) => {
+                password = e.target.value
+              }}
+            />
+            {needConfirm && (
+              <Input.Password
+                placeholder="请再次输入密码"
+                onChange={(e) => {
+                  confirmPassword = e.target.value
+                }}
+              />
+            )}
+          </div>
+        ),
+        onOk: async () => {
+          const p = password.trim()
+          if (!p) {
+            message.error('密码不能为空')
+            throw new Error('empty-password')
+          }
+          if (needConfirm && p !== confirmPassword) {
+            message.error('两次输入的密码不一致')
+            throw new Error('mismatch-password')
+          }
+          resolve(p)
+        },
+        onCancel: () => resolve(null)
+      })
+    })
+  }
+
+  const handleExportData = async () => {
+    const password = await requestTransferPassword('设置导出密码', true)
+    if (!password) return
+    const res = await window.api.exportData({ password })
+    if (res.canceled) return
+    if (res.success) {
+      message.success(`导出成功：${res.filePath || ''}`)
+      return
+    }
+    message.error(res.message || '导出失败')
+  }
+
+  const handleImportData = async () => {
+    let res = await window.api.importData()
+    while (res.requiresPassword) {
+      const password = await requestTransferPassword('输入导入密码', false)
+      if (!password) return
+      res = await window.api.importData({ filePath: res.filePath, password })
+    }
+    if (res.canceled) return
+    if (res.success) {
+      setCurrentPassword(null)
+      setDiaries([])
+      setIsDiaryEditorVisible(false)
+      await loadData()
+      message.success('导入成功，已刷新本地数据')
+      return
+    }
+    message.error(res.message || '导入失败')
   }
 
   const handleAddCategory = async () => {
@@ -554,36 +699,13 @@ function App(): React.JSX.Element {
   }
 
   const handleDateSelect = (date: dayjs.Dayjs) => {
-    const modal = Modal.confirm({
-      title: `操作选择 - ${date.format('YYYY-MM-DD')}`,
-      okButtonProps: { style: { display: 'none' } },
-      cancelText: '取消',
-      content: (
-        <div className="flex flex-col gap-2">
-          <Button
-            type="primary"
-            icon={<BookOutlined />}
-            onClick={() => {
-              modal.destroy()
-              handleOpenDiary(date)
-            }}
-          >
-            写日记/查看日记
-          </Button>
-          <Button
-            icon={<PlusOutlined />}
-            onClick={() => {
-              modal.destroy()
-              setInitialDate(date)
-              setEditingTask(null)
-              setIsModalOpen(true)
-            }}
-          >
-            新建任务
-          </Button>
-        </div>
-      )
-    })
+    setInitialDate(date)
+  }
+
+  const handleCreateTaskFromDate = (date: dayjs.Dayjs) => {
+    setInitialDate(date)
+    setEditingTask(null)
+    setIsModalOpen(true)
   }
 
   const handleOpenDiary = async (date: dayjs.Dayjs) => {
@@ -638,8 +760,13 @@ function App(): React.JSX.Element {
     e.preventDefault()
     e.stopPropagation()
     if (settings.isLocked) return
-    const target = e.target as Element
-    target.setPointerCapture(e.pointerId)
+    if (isWindowMaximized) {
+      void window.api.toggleMaximizeWindow().then((next) => setIsWindowMaximized(next))
+      return
+    }
+    const target = e.currentTarget as Element
+    const pointerId = e.pointerId
+    target.setPointerCapture(pointerId)
 
     const startX = e.screenX
     const startY = e.screenY
@@ -691,8 +818,8 @@ function App(): React.JSX.Element {
       })
     }
 
-    const handlePointerUp = (upEvent: PointerEvent) => {
-      target.releasePointerCapture(upEvent.pointerId)
+    const handlePointerUp = () => {
+      target.releasePointerCapture(pointerId)
       if (frameId) cancelAnimationFrame(frameId)
       document.removeEventListener('pointermove', handlePointerMove)
       document.removeEventListener('pointerup', handlePointerUp)
@@ -705,7 +832,12 @@ function App(): React.JSX.Element {
   const defaultCategoryName = categories[0]?.name || '生活'
   const scopedTasks = tasks.filter((t) => (t.category ?? defaultCategoryName) === activeCategory)
   const scopedDiaries = diaries.filter((d) => d.category === activeCategory)
-  const todoTasks = scopedTasks.filter((t) => !t.isCompleted)
+  const todoTasks = scopedTasks.filter((t) => {
+    if (t.isCompleted) return false
+    const reminderDate = dayjs(t.reminderTime)
+    const today = dayjs()
+    return reminderDate.isSame(today, 'day') || reminderDate.isBefore(today, 'day')
+  })
   const completedTasks = scopedTasks.filter((t) => t.isCompleted)
 
   const items = [
@@ -724,6 +856,7 @@ function App(): React.JSX.Element {
             onToggleComplete={handleToggleComplete}
             onDelete={handleDeleteTask}
             onEdit={handleEditTask}
+            focusedTaskId={focusedTaskId}
           />
         ) : (
           <Empty description="太棒了，所有任务都已完成！" image={Empty.PRESENTED_IMAGE_SIMPLE} />
@@ -743,7 +876,9 @@ function App(): React.JSX.Element {
           diaries={scopedDiaries}
           onSelectDate={handleDateSelect}
           onEditTask={handleEditTask}
+          onDeleteTask={handleDeleteTask}
           onOpenDiary={handleOpenDiary}
+          onCreateTask={handleCreateTaskFromDate}
         />
       )
     },
@@ -762,6 +897,7 @@ function App(): React.JSX.Element {
             onToggleComplete={handleToggleComplete}
             onDelete={handleDeleteTask}
             onEdit={handleEditTask}
+            focusedTaskId={focusedTaskId}
           />
         ) : (
           <Empty description="暂无已完成任务" image={Empty.PRESENTED_IMAGE_SIMPLE} />
@@ -800,6 +936,7 @@ function App(): React.JSX.Element {
             className={clsx('flex-shrink-0 w-full px-6 pt-3 pb-2 z-50 relative', {
               'drag-region cursor-move': !settings.isLocked
             })}
+            onDoubleClick={handleWindowMaximizeToggle}
           >
             <div className="flex flex-col gap-2">
               <div className="flex items-center justify-between">
@@ -824,6 +961,14 @@ function App(): React.JSX.Element {
                   className="no-drag flex items-center gap-1"
                   onPointerDown={(e) => e.stopPropagation()}
                 >
+                  <Button type="text" icon={<MinusOutlined />} onClick={handleWindowMinimize} />
+                  <Button
+                    type="text"
+                    onClick={handleWindowMaximizeToggle}
+                    style={{ fontSize: 16, lineHeight: 1 }}
+                  >
+                    {isWindowMaximized ? '❐' : '□'}
+                  </Button>
                   <Button
                     type="text"
                     icon={settings.isLocked ? <LockOutlined /> : <UnlockOutlined />}
@@ -837,21 +982,23 @@ function App(): React.JSX.Element {
                 </div>
               </div>
 
-              <div
-                className="flex justify-center gap-4 no-drag"
-                onPointerDown={(e) => e.stopPropagation()}
-              >
-                <Button
-                  type="text"
-                  icon={<BookOutlined />}
-                  onClick={() => handleOpenDiary(dayjs())}
+              {activeTab !== 'calendar' && (
+                <div
+                  className="flex justify-center gap-4 no-drag"
+                  onPointerDown={(e) => e.stopPropagation()}
                 >
-                  写今日日记
-                </Button>
-                <Button type="primary" icon={<PlusOutlined />} onClick={handleAddTask}>
-                  新建任务
-                </Button>
-              </div>
+                  <Button
+                    type="text"
+                    icon={<BookOutlined />}
+                    onClick={() => handleOpenDiary(dayjs())}
+                  >
+                    写今日日记
+                  </Button>
+                  <Button type="primary" icon={<PlusOutlined />} onClick={handleAddTask}>
+                    新建任务
+                  </Button>
+                </div>
+              )}
             </div>
           </div>
 
@@ -1058,6 +1205,10 @@ function App(): React.JSX.Element {
             <Switch checked={settings.isPinned} onChange={handlePinnedChange} />
           </Form.Item>
 
+          <Form.Item label="开机自启" tooltip="开启后应用将在系统启动时自动运行">
+            <Switch checked={settings.autoStart} onChange={handleAutoStartChange} />
+          </Form.Item>
+
           <Form.Item label="深色模式" tooltip="开启深色模式（此设置会改变默认背景和字体颜色）">
             <Switch
               checked={settings.darkMode}
@@ -1106,6 +1257,13 @@ function App(): React.JSX.Element {
               ) : (
                 <div className="text-sm text-gray-500">暂无铃声</div>
               )}
+            </div>
+          </Form.Item>
+
+          <Form.Item label="数据迁移" tooltip="导出全部待办与日记数据，在另一台设备选择导出文件进行导入">
+            <div className="flex gap-2">
+              <Button onClick={handleExportData}>导出数据</Button>
+              <Button onClick={handleImportData}>导入数据</Button>
             </div>
           </Form.Item>
 

@@ -7,7 +7,10 @@ import {
   Diary,
   CreateDiaryDTO,
   Settings,
-  Category
+  Category,
+  DataTransferResult,
+  DataExportRequest,
+  DataImportRequest
 } from '../shared/types'
 
 // Custom APIs for renderer
@@ -22,6 +25,9 @@ const api = {
     ipcRenderer.invoke('window:resize-delta', { width, height }),
   setBounds: (bounds: Partial<Electron.Rectangle>): Promise<void> =>
     ipcRenderer.invoke('window:set-bounds', bounds),
+  minimizeWindow: (): Promise<void> => ipcRenderer.invoke('window:minimize'),
+  toggleMaximizeWindow: (): Promise<boolean> => ipcRenderer.invoke('window:toggle-maximize'),
+  isWindowMaximized: (): Promise<boolean> => ipcRenderer.invoke('window:is-maximized'),
 
   // Settings
   getSettings: (): Promise<Settings> => ipcRenderer.invoke('settings:get'),
@@ -46,6 +52,10 @@ const api = {
   deleteSound: (id: string): Promise<boolean> => ipcRenderer.invoke('sounds:delete', id),
   readSound: (id: string): Promise<{ mime: string; dataBase64: string } | null> =>
     ipcRenderer.invoke('sounds:read', id),
+  exportData: (payload: DataExportRequest): Promise<DataTransferResult> =>
+    ipcRenderer.invoke('data:export', payload),
+  importData: (payload?: DataImportRequest): Promise<DataTransferResult> =>
+    ipcRenderer.invoke('data:import', payload),
 
   onReminder: (
     callback: (payload: {

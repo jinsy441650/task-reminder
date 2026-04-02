@@ -17,9 +17,16 @@ interface TaskListProps {
   onToggleComplete: (task: Task) => void
   onDelete: (id: string) => void
   onEdit: (task: Task) => void
+  focusedTaskId?: string | null
 }
 
-const TaskList: React.FC<TaskListProps> = ({ tasks, onToggleComplete, onDelete, onEdit }) => {
+const TaskList: React.FC<TaskListProps> = ({
+  tasks,
+  onToggleComplete,
+  onDelete,
+  onEdit,
+  focusedTaskId
+}) => {
   const getPriorityColor = (priority: string) => {
     switch (priority) {
       case 'high':
@@ -44,6 +51,7 @@ const TaskList: React.FC<TaskListProps> = ({ tasks, onToggleComplete, onDelete, 
       dataSource={tasks}
       renderItem={(task) => (
         <List.Item
+          data-task-id={task.id}
           actions={[
             <Tooltip title="编辑">
               <Button
@@ -65,7 +73,8 @@ const TaskList: React.FC<TaskListProps> = ({ tasks, onToggleComplete, onDelete, 
           ]}
           className={clsx('transition-all duration-300 hover:bg-gray-50 px-4 rounded-lg mb-2', {
             'bg-gray-50 opacity-60': task.isCompleted,
-            'border-l-4 border-red-500': isOverdue(task) && !task.isCompleted
+            'border-l-4 border-red-500': isOverdue(task) && !task.isCompleted,
+            'ring-2 ring-amber-400 bg-amber-50': focusedTaskId === task.id
           })}
         >
           <List.Item.Meta

@@ -85,6 +85,40 @@ export interface DatabaseSchema {
   sounds: Sound[]
 }
 
+export interface DataExportPackage {
+  version: 1
+  exportedAt: string
+  data: DatabaseSchema
+  customSoundFiles: string[]
+}
+
+export interface DataEncryptedExportPackage {
+  version: 1
+  encrypted: true
+  exportedAt: string
+  salt: string
+  iv: string
+  tag: string
+  cipherText: string
+}
+
+export interface DataExportRequest {
+  password: string
+}
+
+export interface DataImportRequest {
+  password?: string
+  filePath?: string
+}
+
+export interface DataTransferResult {
+  success: boolean
+  canceled?: boolean
+  message: string
+  filePath?: string
+  requiresPassword?: boolean
+}
+
 export type CreateTaskDTO = Omit<Task, 'id' | 'createdAt' | 'isCompleted'>
 export type UpdateTaskDTO = Partial<Task>
 export type CreateDiaryDTO = Omit<Diary, 'id' | 'createdAt' | 'updatedAt'>
