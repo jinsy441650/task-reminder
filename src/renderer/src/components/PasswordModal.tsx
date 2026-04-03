@@ -69,13 +69,14 @@ const PasswordModal: React.FC<PasswordModalProps> = ({ visible, onCancel, onSucc
   return (
     <Modal
       title={
-        <div className="flex items-center gap-2">
+        <div className="modal-title flex items-center gap-2">
           <LockOutlined className="text-blue-500" />
           <span>{hasPassword ? '请输入日记密码' : '设置日记密码'}</span>
         </div>
       }
       open={visible}
       onCancel={onCancel}
+      className="app-shell"
       footer={[
         <Button key="cancel" onClick={onCancel}>
           取消
@@ -86,7 +87,7 @@ const PasswordModal: React.FC<PasswordModalProps> = ({ visible, onCancel, onSucc
       ]}
       width={400}
     >
-      <div className="my-4">
+      <div className="my-4 settings-form">
         {!hasPassword && (
           <p className="text-gray-500 mb-4 text-sm">
             初次使用日记功能，请设置一个访问密码。此密码将用于保护您的私密日记。
@@ -98,7 +99,13 @@ const PasswordModal: React.FC<PasswordModalProps> = ({ visible, onCancel, onSucc
             label="密码"
             rules={[{ required: true, message: '请输入密码' }]}
           >
-            <Input.Password placeholder="请输入密码" />
+            <Input.Password
+              placeholder="请输入密码"
+              onPressEnter={(e) => {
+                e.preventDefault()
+                void handleOk()
+              }}
+            />
           </Form.Item>
 
           {!hasPassword && (
@@ -107,7 +114,13 @@ const PasswordModal: React.FC<PasswordModalProps> = ({ visible, onCancel, onSucc
               label="确认密码"
               rules={[{ required: true, message: '请再次输入密码' }]}
             >
-              <Input.Password placeholder="请再次输入密码" />
+              <Input.Password
+                placeholder="请再次输入密码"
+                onPressEnter={(e) => {
+                  e.preventDefault()
+                  void handleOk()
+                }}
+              />
             </Form.Item>
           )}
         </Form>

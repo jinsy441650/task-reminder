@@ -17,7 +17,8 @@ import {
   DataTransferResult,
   DataEncryptedExportPackage,
   DataExportRequest,
-  DataImportRequest
+  DataImportRequest,
+  ImageSaveResult
 } from '../shared/types'
 import { randomUUID, randomBytes, scryptSync, createCipheriv, createDecipheriv } from 'crypto'
 
@@ -542,6 +543,58 @@ app.whenReady().then(async () => {
     return { mime, dataBase64: buf.toString('base64') }
   })
 
+  ipcMain.handle(
+    'diary:image:save-base64',
+    async (
+      _,
+      payload: { dataBase64: string; mime?: string }
+    ): Promise<ImageSaveResult> => {
+      try {
+        const mime = payload?.mime || 'image/jpeg'
+        const base64 = payload?.dataBase64?.replace(/^data:[^;]+;base64,/, '')
+        if (!base64) {
+          return {
+            success: false,
+            fileName: '',
+            filePath: '',
+            mime,
+            message: '图片数据为空'
+          }
+        }
+        const fs = await import('fs')
+        const dir = path.join(dbService.getStorageDir(), 'diary-images')
+        if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true })
+        const ext = mime.includes('png') ? 'png' : mime.includes('webp') ? 'webp' : 'jpg'
+        const fileName = `${Date.now()}-${randomUUID()}.${ext}`
+        const filePath = path.join(dir, fileName)
+        fs.writeFileSync(filePath, Buffer.from(base64, 'base64'))
+        return { success: true, fileName, filePath, mime }
+      } catch (e: any) {
+        return {
+          success: false,
+          fileName: '',
+          filePath: '',
+          mime: payload?.mime || 'image/jpeg',
+          message: e?.message || '保存图片失败'
+        }
+      }
+    }
+  )
+
+  ipcMain.handle('diary:image:read', async (_, fileName: string) => {
+    try {
+      const fs = await import('fs')
+      const fullPath = path.join(dbService.getStorageDir(), 'diary-images', fileName)
+      if (!fs.existsSync(fullPath)) return null
+      const buf = fs.readFileSync(fullPath)
+      const ext = path.extname(fullPath).toLowerCase()
+      const mime = ext === '.png' ? 'image/png' : ext === '.webp' ? 'image/webp' : 'image/jpeg'
+      return { mime, dataBase64: buf.toString('base64') }
+    } catch {
+      return null
+    }
+  })
+
   ipcMain.handle('data:export', async (_, payload: DataExportRequest): Promise<DataTransferResult> => {
     try {
       const password = payload?.password?.trim()
@@ -665,6 +718,55 @@ app.whenReady().then(async () => {
       return { success: true, message: '导入成功', filePath }
     } catch (e: any) {
       return { success: false, message: e?.message || '导入失败' }
+    }
+  })
+
+  ipcMain.handle('data:create-restore-point', async (): Promise<DataTransferResult> => {
+    try {
+      const filePath = await dbService.createRestorePoint('manual')
+      if (!filePath) return { success: false, message: '创建恢复点失败' }
+      return { success: true, message: '恢复点已创建', filePath }
+    } catch (e: any) {
+      return { success: false, message: e?.message || '创建恢复点失败' }
+    }
+  })
+
+  ipcMain.handle('data:restore-latest-point', async (): Promise<DataTransferResult> => {
+    try {
+      const points = await dbService.listRestorePoints()
+      if (points.length === 0) {
+        return { success: false, message: '暂无可用恢复点' }
+      }
+      const latest = points[0]
+      await dbService.createRestorePoint('auto-before-restore')
+      const ok = await dbService.restoreFromPoint(latest.fileName)
+      if (!ok) return { success: false, message: '恢复失败' }
+      notificationService.triggerCheck()
+      return { success: true, message: '已恢复到最近恢复点', filePath: latest.fileName }
+    } catch (e: any) {
+      return { success: false, message: e?.message || '恢复失败' }
+    }
+  })
+
+  ipcMain.handle('data:list-restore-points', async () => {
+    try {
+      const points = await dbService.listRestorePoints()
+      return points
+    } catch {
+      return []
+    }
+  })
+
+  ipcMain.handle('data:restore-point', async (_, payload: { fileName: string }): Promise<DataTransferResult> => {
+    try {
+      if (!payload?.fileName) return { success: false, message: '缺少恢复点文件名' }
+      await dbService.createRestorePoint('auto-before-restore')
+      const ok = await dbService.restoreFromPoint(payload.fileName)
+      if (!ok) return { success: false, message: '恢复失败' }
+      notificationService.triggerCheck()
+      return { success: true, message: '恢复完成', filePath: payload.fileName }
+    } catch (e: any) {
+      return { success: false, message: e?.message || '恢复失败' }
     }
   })
 

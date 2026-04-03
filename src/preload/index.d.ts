@@ -10,7 +10,8 @@ import {
   Category,
   DataTransferResult,
   DataExportRequest,
-  DataImportRequest
+  DataImportRequest,
+  ImageSaveResult
 } from '../shared/types'
 
 declare global {
@@ -43,6 +44,10 @@ declare global {
       readSound: (id: string) => Promise<{ mime: string; dataBase64: string } | null>
       exportData: (payload: DataExportRequest) => Promise<DataTransferResult>
       importData: (payload?: DataImportRequest) => Promise<DataTransferResult>
+      createRestorePoint: () => Promise<DataTransferResult>
+      restoreLatestPoint: () => Promise<DataTransferResult>
+      listRestorePoints: () => Promise<Array<{ fileName: string; createdAt: string }>>
+      restorePoint: (payload: { fileName: string }) => Promise<DataTransferResult>
 
       onReminder: (
         callback: (payload: {
@@ -79,6 +84,11 @@ declare global {
         id: string,
         password: string
       ) => Promise<{ success: boolean; data?: boolean; error?: string }>
+      saveDiaryImageBase64: (payload: {
+        dataBase64: string
+        mime?: string
+      }) => Promise<ImageSaveResult>
+      readDiaryImage: (fileName: string) => Promise<{ mime: string; dataBase64: string } | null>
     }
   }
 }

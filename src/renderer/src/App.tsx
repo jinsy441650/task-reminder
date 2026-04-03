@@ -3,6 +3,7 @@ import {
   Button,
   Tabs,
   Empty,
+  Skeleton,
   message,
   Modal,
   Switch,
@@ -28,7 +29,7 @@ import {
   LockOutlined,
   UnlockOutlined
 } from '@ant-design/icons'
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Task, CreateTaskDTO, Diary, Settings, Sound, Category } from '../../shared/types'
 import TaskList from './components/TaskList'
 import TaskForm from './components/TaskForm'
@@ -67,6 +68,7 @@ function App(): React.JSX.Element {
   const [initialDate, setInitialDate] = useState<dayjs.Dayjs | null>(null)
   const [isWindowMaximized, setIsWindowMaximized] = useState(false)
   const [focusedTaskId, setFocusedTaskId] = useState<string | null>(null)
+  const [isBootLoading, setIsBootLoading] = useState(true)
 
   // Diary states
   const [isPasswordModalVisible, setIsPasswordModalVisible] = useState(false)
@@ -211,23 +213,26 @@ function App(): React.JSX.Element {
     }
   }
 
-  const loadData = async () => {
+  const loadData = useCallback(async () => {
     try {
-      const [allTasks, userSettings, userSounds, userCategories] = await Promise.all([
+      const [tasksRes, settingsRes, categoriesRes] = await Promise.allSettled([
         window.api.getTasks(),
         window.api.getSettings(),
-        window.api.getSounds(),
         window.api.getCategories()
       ])
 
-      const sortedTasks = allTasks.sort((a, b) => {
-        if (a.isCompleted === b.isCompleted) {
-          return dayjs(a.reminderTime).valueOf() - dayjs(b.reminderTime).valueOf()
-        }
-        return a.isCompleted ? 1 : -1
-      })
+      if (tasksRes.status === 'fulfilled') {
+        const sortedTasks = tasksRes.value.sort((a, b) => {
+          if (a.isCompleted === b.isCompleted) {
+            return dayjs(a.reminderTime).valueOf() - dayjs(b.reminderTime).valueOf()
+          }
+          return a.isCompleted ? 1 : -1
+        })
+        setTasks(sortedTasks)
+      } else {
+        message.error('加载任务失败')
+      }
 
-      setTasks(sortedTasks)
       const baseSettings: Settings = {
         notificationEnabled: true,
         autoStart: false,
@@ -240,20 +245,32 @@ function App(): React.JSX.Element {
         backgroundImage: '',
         isLocked: false
       }
-      const mergedSettings: Settings = { ...baseSettings, ...userSettings }
-      setSettings(mergedSettings)
-      setSounds(userSounds)
+      if (settingsRes.status === 'fulfilled') {
+        const mergedSettings: Settings = { ...baseSettings, ...settingsRes.value }
+        setSettings(mergedSettings)
+      } else {
+        message.warning('加载设置失败，已使用默认设置')
+        setSettings(baseSettings)
+      }
 
-      const nextCategories = userCategories.length > 0 ? userCategories : []
-      setCategories(nextCategories)
-      if (nextCategories.length > 0) {
-        const exists = nextCategories.some((c) => c.name === activeCategory)
-        if (!exists) setActiveCategory(nextCategories[0].name)
+      if (categoriesRes.status === 'fulfilled') {
+        const userCategories = categoriesRes.value
+        const nextCategories = userCategories.length > 0 ? userCategories : []
+        setCategories(nextCategories)
+        setActiveCategory((prev) =>
+          nextCategories.length > 0 && !nextCategories.some((c) => c.name === prev)
+            ? nextCategories[0].name
+            : prev
+        )
+      } else {
+        message.warning('加载分类失败')
       }
     } catch (error) {
       console.error('Failed to load data:', error)
+    } finally {
+      setIsBootLoading(false)
     }
-  }
+  }, [])
 
   const loadDiaries = async (pwd: string) => {
     try {
@@ -267,7 +284,50 @@ function App(): React.JSX.Element {
   }
 
   useEffect(() => {
-    loadData()
+    void loadData()
+  }, [loadData])
+
+  const prefetchSounds = useCallback(async () => {
+    try {
+      const userSounds = await window.api.getSounds()
+      setSounds(userSounds)
+    } catch {
+      // ignore
+    }
+  }, [])
+
+  useEffect(() => {
+    const idle = (window as any).requestIdleCallback as
+      | ((cb: () => void, opts?: { timeout?: number }) => number)
+      | undefined
+    if (idle) {
+      const id = idle(() => {
+        if (sounds.length === 0) void prefetchSounds()
+      })
+      return () => {
+        if ((window as any).cancelIdleCallback) (window as any).cancelIdleCallback(id)
+      }
+    } else {
+      const t = setTimeout(() => {
+        if (sounds.length === 0) void prefetchSounds()
+      }, 600)
+      return () => clearTimeout(t)
+    }
+  }, [prefetchSounds, sounds.length])
+
+  useEffect(() => {
+    if (isSettingsOpen && sounds.length === 0) {
+      void prefetchSounds()
+    }
+  }, [isSettingsOpen, sounds.length, prefetchSounds])
+
+  const sortTasksForView = useCallback((list: Task[]): Task[] => {
+    return [...list].sort((a, b) => {
+      if (a.isCompleted === b.isCompleted) {
+        return dayjs(a.reminderTime).valueOf() - dayjs(b.reminderTime).valueOf()
+      }
+      return a.isCompleted ? 1 : -1
+    })
   }, [])
 
   useEffect(() => {
@@ -332,12 +392,6 @@ function App(): React.JSX.Element {
       unsubscribe?.()
     }
   }, [])
-
-  useEffect(() => {
-    if (currentPassword) {
-      loadDiaries(currentPassword)
-    }
-  }, [currentPassword])
 
   useEffect(() => {
     const handleFocusTask = async (_: unknown, payload: { taskId: string }) => {
@@ -576,6 +630,114 @@ function App(): React.JSX.Element {
     message.error(res.message || '导入失败')
   }
 
+  const handleCreateRestorePoint = async () => {
+    const res = await window.api.createRestorePoint()
+    if (res.success) {
+      message.success(`恢复点已创建：${res.filePath || ''}`)
+      return
+    }
+    message.error(res.message || '创建恢复点失败')
+  }
+
+  const handleRestoreLatestPoint = async () => {
+    const ok = await new Promise<boolean>((resolve) => {
+      Modal.confirm({
+        title: '确认恢复到最近恢复点？',
+        content: '此操作将覆盖当前本地数据，建议先创建恢复点备份当前数据。',
+        okText: '确认恢复',
+        cancelText: '取消',
+        onOk: () => resolve(true),
+        onCancel: () => resolve(false)
+      })
+    })
+    if (!ok) return
+    const res = await window.api.restoreLatestPoint()
+    if (res.success) {
+      setCurrentPassword(null)
+      setDiaries([])
+      setIsDiaryEditorVisible(false)
+      await loadData()
+      message.success('已恢复到最近恢复点')
+      return
+    }
+    message.error(res.message || '恢复失败')
+  }
+
+  const handleOpenRestorePoints = async () => {
+    const points = (await window.api.listRestorePoints()).sort((a, b) =>
+      a.createdAt > b.createdAt ? -1 : 1
+    )
+    if (!points.length) {
+      message.info('暂无恢复点')
+      return
+    }
+    let keyword = ''
+    const renderContent = (list: Array<{ fileName: string; createdAt: string }>) => (
+      <div className="max-h-[320px] overflow-auto flex flex-col gap-2 mt-3">
+        <Input
+          placeholder="搜索恢复点文件名"
+          className="mb-2"
+          onChange={(e) => {
+            keyword = e.target.value.trim().toLowerCase()
+          }}
+        />
+        {list
+          .filter((p) => !keyword || p.fileName.toLowerCase().includes(keyword))
+          .map((p) => (
+            <div key={p.fileName} className="flex items-center justify-between gap-2 border border-gray-200 rounded-lg px-3 py-2">
+              <div className="min-w-0">
+                <div className="truncate text-sm">{p.fileName}</div>
+                <div className="text-xs text-gray-500">{dayjs(p.createdAt).format('YYYY-MM-DD HH:mm:ss')}</div>
+              </div>
+              <Button
+                size="small"
+                onClick={async () => {
+                  const ok = await new Promise<boolean>((resolve) => {
+                    Modal.confirm({
+                      title: '确认恢复该恢复点？',
+                      content: p.fileName,
+                      okText: '确认恢复',
+                      cancelText: '取消',
+                      onOk: () => resolve(true),
+                      onCancel: () => resolve(false)
+                    })
+                  })
+                  if (!ok) return
+                  const res = await window.api.restorePoint({ fileName: p.fileName })
+                  if (res.success) {
+                    setCurrentPassword(null)
+                    setDiaries([])
+                    setIsDiaryEditorVisible(false)
+                    await loadData()
+                    message.success('恢复完成（已自动创建恢复前快照）')
+                    return
+                  }
+                  message.error(res.message || '恢复失败')
+                }}
+              >
+                恢复
+              </Button>
+            </div>
+          ))}
+      </div>
+    )
+
+    const modalRef = Modal.confirm({
+      title: '选择恢复点',
+      width: 520,
+      okText: '关闭',
+      cancelButtonProps: { style: { display: 'none' } },
+      content: renderContent(points)
+    })
+    const forceRefresh = () => {
+      modalRef.update({
+        content: renderContent(points)
+      })
+    }
+    const inputEl = document.querySelector('.ant-modal-confirm .ant-input')
+    inputEl?.addEventListener('input', forceRefresh)
+  }
+
   const handleAddCategory = async () => {
     const name = newCategoryName.trim()
     if (!name) return
@@ -650,11 +812,11 @@ function App(): React.JSX.Element {
     setIsModalOpen(true)
   }
 
-  const handleEditTask = (task: Task) => {
+  const handleEditTask = useCallback((task: Task) => {
     setEditingTask(task)
     setInitialDate(null)
     setIsModalOpen(true)
-  }
+  }, [])
 
   const handleSaveTask = async (values: CreateTaskDTO) => {
     try {
@@ -663,62 +825,63 @@ function App(): React.JSX.Element {
         category: values.category ? values.category : activeCategory
       }
       if (editingTask) {
-        await window.api.updateTask(editingTask.id, normalizedValues)
+        const updated = await window.api.updateTask(editingTask.id, normalizedValues)
+        if (updated) {
+          setTasks((prev) => sortTasksForView(prev.map((t) => (t.id === updated.id ? updated : t))))
+        }
         message.success('任务更新成功')
       } else {
-        await window.api.addTask(normalizedValues)
+        const created = await window.api.addTask(normalizedValues)
+        setTasks((prev) => sortTasksForView([...prev, created]))
         message.success('任务创建成功')
       }
       setIsModalOpen(false)
-      loadData()
     } catch (error) {
       console.error('Failed to save task:', error)
       message.error('保存失败')
     }
   }
 
-  const handleDeleteTask = async (id: string) => {
+  const handleDeleteTask = useCallback(async (id: string) => {
     try {
       await window.api.deleteTask(id)
+      setTasks((prev) => prev.filter((t) => t.id !== id))
+      setFocusedTaskId((prev) => (prev === id ? null : prev))
       message.success('任务已删除')
-      loadData()
     } catch (error) {
       console.error('Failed to delete task:', error)
       message.error('删除失败')
     }
-  }
+  }, [])
 
-  const handleToggleComplete = async (task: Task) => {
+  const handleToggleComplete = useCallback(async (task: Task) => {
     try {
-      await window.api.updateTask(task.id, { isCompleted: !task.isCompleted })
-      loadData()
+      const updated = await window.api.updateTask(task.id, { isCompleted: !task.isCompleted })
+      if (updated) {
+        setTasks((prev) => sortTasksForView(prev.map((t) => (t.id === updated.id ? updated : t))))
+      }
     } catch (error) {
       console.error('Failed to toggle task:', error)
       message.error('操作失败')
     }
-  }
+  }, [sortTasksForView])
 
-  const handleDateSelect = (date: dayjs.Dayjs) => {
+  const handleDateSelect = useCallback((date: dayjs.Dayjs) => {
     setInitialDate(date)
-  }
+  }, [])
 
-  const handleCreateTaskFromDate = (date: dayjs.Dayjs) => {
+  const handleCreateTaskFromDate = useCallback((date: dayjs.Dayjs) => {
     setInitialDate(date)
     setEditingTask(null)
     setIsModalOpen(true)
-  }
+  }, [])
 
-  const handleOpenDiary = async (date: dayjs.Dayjs) => {
+  const handleOpenDiary = useCallback(async (date: dayjs.Dayjs) => {
     setEditingDiaryDate(date)
     setEditingDiaryCategory(activeCategory)
-
-    if (!currentPassword) {
-      setIsPasswordModalVisible(true)
-      return
-    }
-
-    await openDiaryEditorWithPassword(date, activeCategory, currentPassword)
-  }
+    setCurrentPassword(null)
+    setIsPasswordModalVisible(true)
+  }, [activeCategory])
 
   const openDiaryEditorWithPassword = async (
     date: dayjs.Dayjs,
@@ -749,6 +912,8 @@ function App(): React.JSX.Element {
 
   const handleDiarySave = () => {
     setIsDiaryEditorVisible(false)
+    setCurrentPassword(null)
+    setCurrentDiaryData(undefined)
     if (currentPassword) {
       loadDiaries(currentPassword)
     }
@@ -829,18 +994,26 @@ function App(): React.JSX.Element {
     document.addEventListener('pointerup', handlePointerUp)
   }
 
-  const defaultCategoryName = categories[0]?.name || '生活'
-  const scopedTasks = tasks.filter((t) => (t.category ?? defaultCategoryName) === activeCategory)
-  const scopedDiaries = diaries.filter((d) => d.category === activeCategory)
-  const todoTasks = scopedTasks.filter((t) => {
-    if (t.isCompleted) return false
-    const reminderDate = dayjs(t.reminderTime)
+  const defaultCategoryName = useMemo(() => categories[0]?.name || '生活', [categories])
+  const scopedTasks = useMemo(
+    () => tasks.filter((t) => (t.category ?? defaultCategoryName) === activeCategory),
+    [tasks, defaultCategoryName, activeCategory]
+  )
+  const scopedDiaries = useMemo(
+    () => diaries.filter((d) => d.category === activeCategory),
+    [diaries, activeCategory]
+  )
+  const todoTasks = useMemo(() => {
     const today = dayjs()
-    return reminderDate.isSame(today, 'day') || reminderDate.isBefore(today, 'day')
-  })
-  const completedTasks = scopedTasks.filter((t) => t.isCompleted)
+    return scopedTasks.filter((t) => {
+      if (t.isCompleted) return false
+      const reminderDate = dayjs(t.reminderTime)
+      return reminderDate.isSame(today, 'day') || reminderDate.isBefore(today, 'day')
+    })
+  }, [scopedTasks])
+  const completedTasks = useMemo(() => scopedTasks.filter((t) => t.isCompleted), [scopedTasks])
 
-  const items = [
+  const items = useMemo(() => [
     {
       key: 'todo',
       label: (
@@ -850,7 +1023,12 @@ function App(): React.JSX.Element {
         </span>
       ),
       children:
-        todoTasks.length > 0 ? (
+        isBootLoading ? (
+          <div className="app-skeleton-wrap">
+            <Skeleton active title={false} paragraph={{ rows: 5 }} />
+            <Skeleton active title={false} paragraph={{ rows: 4 }} />
+          </div>
+        ) : todoTasks.length > 0 ? (
           <TaskList
             tasks={todoTasks}
             onToggleComplete={handleToggleComplete}
@@ -859,7 +1037,9 @@ function App(): React.JSX.Element {
             focusedTaskId={focusedTaskId}
           />
         ) : (
-          <Empty description="太棒了，所有任务都已完成！" image={Empty.PRESENTED_IMAGE_SIMPLE} />
+          <div className="app-empty-state">
+            <Empty description="太棒了，所有任务都已完成！" image={Empty.PRESENTED_IMAGE_SIMPLE} />
+          </div>
         )
     },
     {
@@ -871,15 +1051,21 @@ function App(): React.JSX.Element {
         </span>
       ),
       children: (
-        <TaskCalendar
-          tasks={scopedTasks}
-          diaries={scopedDiaries}
-          onSelectDate={handleDateSelect}
-          onEditTask={handleEditTask}
-          onDeleteTask={handleDeleteTask}
-          onOpenDiary={handleOpenDiary}
-          onCreateTask={handleCreateTaskFromDate}
-        />
+        isBootLoading ? (
+          <div className="app-skeleton-wrap">
+            <Skeleton active title paragraph={{ rows: 8 }} />
+          </div>
+        ) : (
+          <TaskCalendar
+            tasks={scopedTasks}
+            diaries={scopedDiaries}
+            onSelectDate={handleDateSelect}
+            onEditTask={handleEditTask}
+            onDeleteTask={handleDeleteTask}
+            onOpenDiary={handleOpenDiary}
+            onCreateTask={handleCreateTaskFromDate}
+          />
+        )
       )
     },
     {
@@ -891,7 +1077,12 @@ function App(): React.JSX.Element {
         </span>
       ),
       children:
-        completedTasks.length > 0 ? (
+        isBootLoading ? (
+          <div className="app-skeleton-wrap">
+            <Skeleton active title={false} paragraph={{ rows: 4 }} />
+            <Skeleton active title={false} paragraph={{ rows: 3 }} />
+          </div>
+        ) : completedTasks.length > 0 ? (
           <TaskList
             tasks={completedTasks}
             onToggleComplete={handleToggleComplete}
@@ -900,47 +1091,62 @@ function App(): React.JSX.Element {
             focusedTaskId={focusedTaskId}
           />
         ) : (
-          <Empty description="暂无已完成任务" image={Empty.PRESENTED_IMAGE_SIMPLE} />
+          <div className="app-empty-state">
+            <Empty description="暂无已完成任务" image={Empty.PRESENTED_IMAGE_SIMPLE} />
+          </div>
         )
     }
-  ]
+  ], [
+    todoTasks,
+    completedTasks,
+    scopedTasks,
+    scopedDiaries,
+    handleToggleComplete,
+    handleDeleteTask,
+    handleEditTask,
+    focusedTaskId,
+    isBootLoading,
+    handleDateSelect,
+    handleOpenDiary,
+    handleCreateTaskFromDate
+  ])
   const isDiaryMode = isDiaryEditorVisible && editingDiaryDate && currentPassword
   const effectiveTextColor = settings.textColor ?? (settings.darkMode ? '#e2e8f0' : '#111827')
+  const containerStyle = useMemo(
+    () =>
+      ({
+        ['--text-color' as any]: effectiveTextColor,
+        ['--app-bg-color' as any]: settings.backgroundColor || (settings.darkMode ? '#0f172a' : '#ffffff'),
+        ['--app-bg-opacity' as any]: String(
+          settings.backgroundOpacity !== undefined ? settings.backgroundOpacity : 0.94
+        ),
+        ['--app-bg-image' as any]: settings.backgroundImage ? `url(${settings.backgroundImage})` : 'none'
+      } as React.CSSProperties),
+    [effectiveTextColor, settings.backgroundColor, settings.darkMode, settings.backgroundOpacity, settings.backgroundImage]
+  )
 
   return (
     <div
-      className={clsx('h-screen w-screen flex flex-col relative', {
+      className={clsx('app-shell h-screen w-screen flex flex-col relative', {
         'dark-mode': settings.darkMode
       })}
     >
       <div
         className="app-container flex flex-col h-full w-full"
-        style={
-          {
-            ['--text-color' as any]: effectiveTextColor,
-            ['--app-bg-color' as any]:
-              settings.backgroundColor || (settings.darkMode ? '#0f172a' : '#ffffff'),
-            ['--app-bg-opacity' as any]: String(
-              settings.backgroundOpacity !== undefined ? settings.backgroundOpacity : 0.94
-            ),
-            ['--app-bg-image' as any]: settings.backgroundImage
-              ? `url(${settings.backgroundImage})`
-              : 'none'
-          } as React.CSSProperties
-        }
+        style={containerStyle}
       >
         <audio ref={reminderAudioRef} preload="auto" />
         <div className="app-content flex flex-col h-full w-full">
           {/* Header - Drag Region */}
           <div
-            className={clsx('flex-shrink-0 w-full px-6 pt-3 pb-2 z-50 relative', {
+            className={clsx('app-header flex-shrink-0 w-full px-6 pt-3 pb-2 z-50 relative', {
               'drag-region cursor-move': !settings.isLocked
             })}
             onDoubleClick={handleWindowMaximizeToggle}
           >
             <div className="flex flex-col gap-2">
               <div className="flex items-center justify-between">
-                <div className="no-drag" onPointerDown={(e) => e.stopPropagation()}>
+                <div className="no-drag category-switch" onPointerDown={(e) => e.stopPropagation()}>
                   <Segmented
                   value={activeCategory}
                   onChange={(v) => setActiveCategory(v as string)}
@@ -958,12 +1164,13 @@ function App(): React.JSX.Element {
                 </div>
 
                 <div
-                  className="no-drag flex items-center gap-1"
+                  className="no-drag flex items-center gap-1 window-actions"
                   onPointerDown={(e) => e.stopPropagation()}
                 >
-                  <Button type="text" icon={<MinusOutlined />} onClick={handleWindowMinimize} />
+                  <Button type="text" className="window-btn" icon={<MinusOutlined />} onClick={handleWindowMinimize} />
                   <Button
                     type="text"
+                    className="window-btn"
                     onClick={handleWindowMaximizeToggle}
                     style={{ fontSize: 16, lineHeight: 1 }}
                   >
@@ -971,11 +1178,13 @@ function App(): React.JSX.Element {
                   </Button>
                   <Button
                     type="text"
+                    className="window-btn"
                     icon={settings.isLocked ? <LockOutlined /> : <UnlockOutlined />}
                     onClick={handleLockToggle}
                   />
                   <Button
                     type="text"
+                    className="window-btn"
                     icon={<SettingOutlined />}
                     onClick={() => setIsSettingsOpen(true)}
                   />
@@ -984,17 +1193,18 @@ function App(): React.JSX.Element {
 
               {activeTab !== 'calendar' && (
                 <div
-                  className="flex justify-center gap-4 no-drag"
+                  className="quick-actions flex justify-center gap-4 no-drag"
                   onPointerDown={(e) => e.stopPropagation()}
                 >
                   <Button
                     type="text"
+                    className="action-btn action-btn-subtle"
                     icon={<BookOutlined />}
                     onClick={() => handleOpenDiary(dayjs())}
                   >
                     写今日日记
                   </Button>
-                  <Button type="primary" icon={<PlusOutlined />} onClick={handleAddTask}>
+                  <Button type="primary" className="action-btn action-btn-primary" icon={<PlusOutlined />} onClick={handleAddTask}>
                     新建任务
                   </Button>
                 </div>
@@ -1004,7 +1214,7 @@ function App(): React.JSX.Element {
 
           {/* Scrollable Content */}
           <div className="flex-1 w-full relative overflow-hidden">
-            <Content className="h-full w-full p-6 content-scroll-area custom-scrollbar">
+            <Content className="app-main h-full w-full p-6 content-scroll-area custom-scrollbar">
               {isDiaryMode ? (
                 <DiaryEditor
                   date={editingDiaryDate}
@@ -1016,14 +1226,14 @@ function App(): React.JSX.Element {
                   onCancel={() => setIsDiaryEditorVisible(false)}
                 />
               ) : (
-                <div className="max-w-5xl mx-auto h-full">
+                <div className="app-tabs-wrap max-w-5xl mx-auto h-full">
                   <Tabs
                     activeKey={activeTab}
                     onChange={setActiveTab}
                     items={items}
                     type="card"
                     className="custom-tabs h-full"
-                    destroyInactiveTabPane={false}
+                    destroyInactiveTabPane
                   />
                 </div>
               )}
@@ -1130,13 +1340,16 @@ function App(): React.JSX.Element {
       <Modal
         title="应用设置"
         open={isSettingsOpen}
+        className="app-settings-modal"
         onCancel={() => setIsSettingsOpen(false)}
         footer={null}
         width={400}
         zIndex={1001}
       >
-        <Form layout="vertical" className="mt-4">
-          <Form.Item label="字体颜色">
+        <Form layout="vertical" className="mt-4 settings-form">
+          <div className="settings-section">
+            <div className="settings-section-title">主题外观</div>
+            <Form.Item label="字体颜色">
             <ColorPicker
               value={settings.textColor ?? effectiveTextColor}
               onChange={(value) =>
@@ -1145,9 +1358,9 @@ function App(): React.JSX.Element {
               onChangeComplete={(value) => handleTextColorChange(value.toHexString())}
               showText
             />
-          </Form.Item>
+            </Form.Item>
 
-          <Form.Item label="背景颜色">
+            <Form.Item label="背景颜色">
             <ColorPicker
               value={settings.backgroundColor || (settings.darkMode ? '#0f172a' : '#ffffff')}
               onChange={(value) =>
@@ -1156,9 +1369,9 @@ function App(): React.JSX.Element {
               onChangeComplete={(value) => handleBackgroundColorChange(value.toHexString())}
               showText
             />
-          </Form.Item>
+            </Form.Item>
 
-          <Form.Item label="背景透明度">
+            <Form.Item label="背景透明度">
             <Slider
               min={0}
               max={1}
@@ -1167,9 +1380,9 @@ function App(): React.JSX.Element {
               onChange={handleBackgroundOpacityChange}
               tooltip={{ formatter: (value) => `${Math.round((value || 0) * 100)}%` }}
             />
-          </Form.Item>
+            </Form.Item>
 
-          <Form.Item label="背景图片">
+            <Form.Item label="背景图片">
             <div className="flex flex-col gap-2">
               <Upload
                 accept="image/*"
@@ -1199,26 +1412,29 @@ function App(): React.JSX.Element {
                 </div>
               )}
             </div>
-          </Form.Item>
+            </Form.Item>
+          </div>
 
-          <Form.Item label="固定在桌面底层" tooltip="开启后窗口将失去边框并贴在桌面底层">
+          <div className="settings-section">
+            <div className="settings-section-title">系统行为</div>
+            <Form.Item label="固定在桌面底层" tooltip="开启后窗口将失去边框并贴在桌面底层">
             <Switch checked={settings.isPinned} onChange={handlePinnedChange} />
-          </Form.Item>
+            </Form.Item>
 
-          <Form.Item label="开机自启" tooltip="开启后应用将在系统启动时自动运行">
+            <Form.Item label="开机自启" tooltip="开启后应用将在系统启动时自动运行">
             <Switch checked={settings.autoStart} onChange={handleAutoStartChange} />
-          </Form.Item>
+            </Form.Item>
 
-          <Form.Item label="深色模式" tooltip="开启深色模式（此设置会改变默认背景和字体颜色）">
+            <Form.Item label="深色模式" tooltip="开启深色模式（此设置会改变默认背景和字体颜色）">
             <Switch
               checked={settings.darkMode}
               onChange={handleDarkModeChange}
               checkedChildren="开启"
               unCheckedChildren="关闭"
             />
-          </Form.Item>
+            </Form.Item>
 
-          <Form.Item label="通知测试" tooltip="用于验证系统通知权限是否正常">
+            <Form.Item label="通知测试" tooltip="用于验证系统通知权限是否正常">
             <Button
               onClick={async () => {
                 const ok = await window.api.testNotification()
@@ -1227,9 +1443,12 @@ function App(): React.JSX.Element {
             >
               发送测试提醒
             </Button>
-          </Form.Item>
+            </Form.Item>
+          </div>
 
-          <Form.Item label="铃声管理" tooltip="导入音频文件后，可在任务里选择铃声">
+          <div className="settings-section">
+            <div className="settings-section-title">资源与数据</div>
+            <Form.Item label="铃声管理" tooltip="导入音频文件后，可在任务里选择铃声">
             <div className="flex flex-col gap-2">
               <Button icon={<UploadOutlined />} onClick={handlePickAndImportSound}>
                 导入铃声
@@ -1258,16 +1477,19 @@ function App(): React.JSX.Element {
                 <div className="text-sm text-gray-500">暂无铃声</div>
               )}
             </div>
-          </Form.Item>
+            </Form.Item>
 
-          <Form.Item label="数据迁移" tooltip="导出全部待办与日记数据，在另一台设备选择导出文件进行导入">
+            <Form.Item label="数据迁移" tooltip="导出全部待办与日记数据，在另一台设备选择导出文件进行导入">
             <div className="flex gap-2">
               <Button onClick={handleExportData}>导出数据</Button>
               <Button onClick={handleImportData}>导入数据</Button>
+                <Button onClick={handleCreateRestorePoint}>创建恢复点</Button>
+                <Button onClick={handleRestoreLatestPoint}>恢复最近点</Button>
+              <Button onClick={handleOpenRestorePoints}>选择恢复点</Button>
             </div>
-          </Form.Item>
+            </Form.Item>
 
-          <Form.Item label="分类管理" tooltip="添加/重命名/删除分类（删除前需确保该分类无日记）">
+            <Form.Item label="分类管理" tooltip="添加/重命名/删除分类（删除前需确保该分类无日记）">
             <div className="flex flex-col gap-3">
               <div className="flex gap-2">
                 <Input
@@ -1300,7 +1522,8 @@ function App(): React.JSX.Element {
                 <div className="text-sm text-gray-500">暂无分类</div>
               )}
             </div>
-          </Form.Item>
+            </Form.Item>
+          </div>
         </Form>
       </Modal>
 

@@ -51,6 +51,9 @@ function hashPassword(password: string): string {
 class DatabaseService {
   private db: Low<DatabaseSchema> | null = null
   private storageDir: string | null = null
+  private lastBackupAt = 0
+  private readonly backupMinIntervalMs = 60 * 1000
+  private readonly backupRetentionCount = 30
 
   private buildDefaultData(): DatabaseSchema {
     return {
@@ -128,8 +131,87 @@ class DatabaseService {
       return { ...d, content: this.encryptDiaryContent(d.content, password) }
     })
     if (changed) {
-      void this.db.write()
+      void this.writeWithBackup('legacy-diary-migration', true)
     }
+  }
+
+  private async writeWithBackup(reason = 'auto', forceBackup = false): Promise<void> {
+    if (!this.db) throw new Error('DB not initialized')
+    await this.db.write()
+    if (!this.storageDir) return
+    const now = Date.now()
+    if (!forceBackup && now - this.lastBackupAt < this.backupMinIntervalMs) return
+    const fs = await import('fs')
+    const backupDir = path.join(this.storageDir, 'backups')
+    if (!fs.existsSync(backupDir)) {
+      fs.mkdirSync(backupDir, { recursive: true })
+    }
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-')
+    const safeReason = reason.replace(/[^a-zA-Z0-9-_]/g, '_').slice(0, 32) || 'auto'
+    const file = path.join(backupDir, `${stamp}-${safeReason}.json`)
+    fs.writeFileSync(file, JSON.stringify(this.db.data, null, 2), 'utf-8')
+    this.lastBackupAt = now
+
+    const allBackups = fs
+      .readdirSync(backupDir)
+      .filter((f) => f.endsWith('.json'))
+      .map((f) => ({
+        fileName: f,
+        fullPath: path.join(backupDir, f),
+        mtime: fs.statSync(path.join(backupDir, f)).mtimeMs
+      }))
+      .sort((a, b) => b.mtime - a.mtime)
+
+    const stale = allBackups.slice(this.backupRetentionCount)
+    stale.forEach((item) => {
+      try {
+        fs.rmSync(item.fullPath, { force: true })
+      } catch {}
+    })
+  }
+
+  private getBackupDirPath(): string {
+    if (!this.storageDir) throw new Error('Storage dir not initialized')
+    return path.join(this.storageDir, 'backups')
+  }
+
+  async createRestorePoint(label = 'manual'): Promise<string> {
+    if (!this.db) throw new Error('DB not initialized')
+    await this.writeWithBackup(`restore-point-${label}`, true)
+    const fs = await import('fs')
+    const backupDir = this.getBackupDirPath()
+    if (!fs.existsSync(backupDir)) return ''
+    const latest = fs
+      .readdirSync(backupDir)
+      .filter((f) => f.endsWith('.json'))
+      .map((f) => ({ name: f, mtime: fs.statSync(path.join(backupDir, f)).mtimeMs }))
+      .sort((a, b) => b.mtime - a.mtime)[0]
+    return latest ? path.join(backupDir, latest.name) : ''
+  }
+
+  async listRestorePoints(): Promise<Array<{ fileName: string; createdAt: string }>> {
+    const fs = await import('fs')
+    const backupDir = this.getBackupDirPath()
+    if (!fs.existsSync(backupDir)) return []
+    return fs
+      .readdirSync(backupDir)
+      .filter((f) => f.endsWith('.json'))
+      .map((f) => ({
+        fileName: f,
+        createdAt: new Date(fs.statSync(path.join(backupDir, f)).mtimeMs).toISOString()
+      }))
+      .sort((a, b) => (a.createdAt > b.createdAt ? -1 : 1))
+  }
+
+  async restoreFromPoint(fileName: string): Promise<boolean> {
+    const fs = await import('fs')
+    const backupDir = this.getBackupDirPath()
+    const fullPath = path.join(backupDir, fileName)
+    if (!fs.existsSync(fullPath)) return false
+    const raw = fs.readFileSync(fullPath, 'utf-8')
+    const parsed = JSON.parse(raw) as Partial<DatabaseSchema>
+    await this.replaceDatabase(parsed)
+    return true
   }
 
   async init() {
@@ -153,7 +235,7 @@ class DatabaseService {
     await this.db.read()
     this.db.data = this.normalizeDatabaseData(this.db.data)
 
-    await this.db.write()
+    await this.writeWithBackup('init', true)
   }
 
   getDatabaseSnapshot(): DatabaseSchema {
@@ -164,7 +246,7 @@ class DatabaseService {
   async replaceDatabase(data: Partial<DatabaseSchema>): Promise<DatabaseSchema> {
     if (!this.db) throw new Error('DB not initialized')
     this.db.data = this.normalizeDatabaseData(data)
-    await this.db.write()
+    await this.writeWithBackup('replace-database', true)
     return this.getDatabaseSnapshot()
   }
 
@@ -183,7 +265,7 @@ class DatabaseService {
 
     const category = { id: randomUUID(), name: trimmed, color }
     this.db.data.categories.push(category)
-    await this.db.write()
+    await this.writeWithBackup('add-category')
     return category
   }
 
@@ -208,7 +290,7 @@ class DatabaseService {
       d.category === oldName ? { ...d, category: trimmed } : d
     )
 
-    await this.db.write()
+    await this.writeWithBackup('rename-category')
     return target
   }
 
@@ -228,7 +310,7 @@ class DatabaseService {
     )
 
     this.db.data.categories = this.db.data.categories.filter((c) => c.id !== id)
-    await this.db.write()
+    await this.writeWithBackup('delete-category')
     return true
   }
 
@@ -245,7 +327,7 @@ class DatabaseService {
   async addSound(sound: Sound): Promise<Sound> {
     if (!this.db) throw new Error('DB not initialized')
     this.db.data.sounds.push(sound)
-    await this.db.write()
+    await this.writeWithBackup('add-sound')
     return sound
   }
 
@@ -260,7 +342,7 @@ class DatabaseService {
     )
 
     if (this.db.data.sounds.length !== initial) {
-      await this.db.write()
+      await this.writeWithBackup('delete-sound')
       return true
     }
     return false
@@ -286,7 +368,7 @@ class DatabaseService {
     }
 
     this.db.data.tasks.push(newTask)
-    await this.db.write()
+    await this.writeWithBackup('add-task')
     return newTask
   }
 
@@ -306,7 +388,7 @@ class DatabaseService {
     }
 
     this.db.data.tasks[index] = updatedTask
-    await this.db.write()
+    await this.writeWithBackup('update-task')
     return updatedTask
   }
 
@@ -317,7 +399,7 @@ class DatabaseService {
     this.db.data.tasks = this.db.data.tasks.filter((t) => t.id !== id)
 
     if (this.db.data.tasks.length !== initialLength) {
-      await this.db.write()
+      await this.writeWithBackup('delete-task')
       return true
     }
     return false
@@ -339,7 +421,7 @@ class DatabaseService {
   async updateSettings(updates: Partial<Settings>): Promise<Settings> {
     if (!this.db) throw new Error('DB not initialized')
     this.db.data.settings = { ...this.db.data.settings, ...updates }
-    await this.db.write()
+    await this.writeWithBackup('update-settings')
     return this.db.data.settings
   }
 
@@ -360,7 +442,7 @@ class DatabaseService {
   async setDiaryPassword(password: string): Promise<boolean> {
     if (!this.db) return false
     this.db.data.settings.diaryPassword = hashPassword(password)
-    await this.db.write()
+    await this.writeWithBackup('set-diary-password', true)
     return true
   }
 
@@ -412,7 +494,7 @@ class DatabaseService {
         updatedAt: now
       }
       this.db.data.diaries[existingIndex] = updatedDiary
-      await this.db.write()
+      await this.writeWithBackup('update-diary')
       return { ...updatedDiary, content: diaryData.content }
     } else {
       const newDiary: Diary = {
@@ -423,7 +505,7 @@ class DatabaseService {
         updatedAt: now
       }
       this.db.data.diaries.push(newDiary)
-      await this.db.write()
+      await this.writeWithBackup('add-diary')
       return { ...newDiary, content: diaryData.content }
     }
   }
@@ -438,7 +520,7 @@ class DatabaseService {
     this.db.data.diaries = this.db.data.diaries.filter((d) => d.id !== id)
 
     if (this.db.data.diaries.length !== initialLength) {
-      await this.db.write()
+      await this.writeWithBackup('delete-diary')
       return true
     }
     return false

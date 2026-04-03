@@ -10,7 +10,8 @@ import {
   Category,
   DataTransferResult,
   DataExportRequest,
-  DataImportRequest
+  DataImportRequest,
+  ImageSaveResult
 } from '../shared/types'
 
 // Custom APIs for renderer
@@ -56,6 +57,14 @@ const api = {
     ipcRenderer.invoke('data:export', payload),
   importData: (payload?: DataImportRequest): Promise<DataTransferResult> =>
     ipcRenderer.invoke('data:import', payload),
+  createRestorePoint: (): Promise<DataTransferResult> =>
+    ipcRenderer.invoke('data:create-restore-point'),
+  restoreLatestPoint: (): Promise<DataTransferResult> =>
+    ipcRenderer.invoke('data:restore-latest-point'),
+  listRestorePoints: (): Promise<Array<{ fileName: string; createdAt: string }>> =>
+    ipcRenderer.invoke('data:list-restore-points'),
+  restorePoint: (payload: { fileName: string }): Promise<DataTransferResult> =>
+    ipcRenderer.invoke('data:restore-point', payload),
 
   onReminder: (
     callback: (payload: {
@@ -111,7 +120,13 @@ const api = {
     id: string,
     password: string
   ): Promise<{ success: boolean; data?: boolean; error?: string }> =>
-    ipcRenderer.invoke('diary:delete', { id, password })
+    ipcRenderer.invoke('diary:delete', { id, password }),
+  saveDiaryImageBase64: (payload: {
+    dataBase64: string
+    mime?: string
+  }): Promise<ImageSaveResult> => ipcRenderer.invoke('diary:image:save-base64', payload),
+  readDiaryImage: (fileName: string): Promise<{ mime: string; dataBase64: string } | null> =>
+    ipcRenderer.invoke('diary:image:read', fileName)
 }
 
 // Use `contextBridge` APIs to expose Electron APIs to

@@ -150,14 +150,15 @@ const TaskForm: React.FC<TaskFormProps> = ({
 
   return (
     <Modal
-      title={initialValues ? '编辑任务' : '新建任务'}
+      title={<div className="modal-title">{initialValues ? '编辑任务' : '新建任务'}</div>}
       open={visible}
       onOk={handleOk}
       onCancel={onCancel}
       okText="确定"
       cancelText="取消"
+      className="app-shell"
     >
-      <Form form={form} layout="vertical">
+      <Form form={form} layout="vertical" className="settings-form">
         <Form.Item
           name="title"
           label="任务标题"

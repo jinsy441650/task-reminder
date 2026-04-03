@@ -13,7 +13,7 @@ import {
   DeleteOutlined,
   UnorderedListOutlined
 } from '@ant-design/icons'
-import { isValidElement, useMemo, useState } from 'react'
+import { isValidElement, memo, useCallback, useMemo, useState } from 'react'
 import clsx from 'clsx'
 
 interface TaskCalendarProps {
@@ -39,13 +39,17 @@ const TaskCalendar: React.FC<TaskCalendarProps> = ({
 
   const getDateKey = (value: Dayjs) => value.format('YYYY-MM-DD')
 
-  const tasksByDate = useMemo(() => {
+  const { tasksByDate, pendingCountByDate } = useMemo(() => {
     const result = new Map<string, Task[]>()
+    const pending = new Map<string, number>()
     tasks.forEach((task) => {
       const key = getDateKey(dayjs(task.reminderTime))
       const list = result.get(key) || []
       list.push(task)
       result.set(key, list)
+      if (!task.isCompleted) {
+        pending.set(key, (pending.get(key) || 0) + 1)
+      }
     })
     result.forEach((list) => {
       list.sort((a, b) => {
@@ -53,18 +57,25 @@ const TaskCalendar: React.FC<TaskCalendarProps> = ({
         return dayjs(a.reminderTime).valueOf() - dayjs(b.reminderTime).valueOf()
       })
     })
-    return result
+    return { tasksByDate: result, pendingCountByDate: pending }
   }, [tasks])
 
   const diaryDateSet = useMemo(() => {
     return new Set(diaries.map((d) => d.date))
   }, [diaries])
 
-  const getTasksForDate = (value: Dayjs) => tasksByDate.get(getDateKey(value)) || []
-  const hasDiaryForDate = (value: Dayjs) => diaryDateSet.has(getDateKey(value))
+  const getTasksForDate = useCallback((value: Dayjs) => tasksByDate.get(getDateKey(value)) || [], [tasksByDate])
+  const hasDiaryForDate = useCallback((value: Dayjs) => diaryDateSet.has(getDateKey(value)), [diaryDateSet])
+  const getPendingCountForDate = useCallback(
+    (value: Dayjs) => pendingCountByDate.get(getDateKey(value)) || 0,
+    [pendingCountByDate]
+  )
 
-  const selectedTasks = getTasksForDate(selectedDate)
-  const selectedDayHasDiary = hasDiaryForDate(selectedDate)
+  const selectedTasks = useMemo(() => getTasksForDate(selectedDate), [getTasksForDate, selectedDate])
+  const selectedDayHasDiary = useMemo(
+    () => hasDiaryForDate(selectedDate),
+    [hasDiaryForDate, selectedDate]
+  )
   const monthTaskCount = useMemo(
     () => tasks.filter((task) => dayjs(task.reminderTime).isSame(selectedDate, 'month')).length,
     [tasks, selectedDate]
@@ -88,6 +99,97 @@ const TaskCalendar: React.FC<TaskCalendarProps> = ({
     }
   }
 
+  const todayKey = dayjs().format('YYYY-MM-DD')
+
+  const renderHeader = useCallback(({ value, onChange }: { value: Dayjs; onChange: (date: Dayjs) => void }) => {
+    const title = value.format('YYYY 年 M 月')
+    return (
+      <div className="calendar-toolbar">
+        <div className="calendar-toolbar-title-wrap">
+          <div className="calendar-toolbar-title">{title}</div>
+          <div className="calendar-toolbar-subtitle">
+            本月 {monthTaskCount} 个任务 · {monthDiaryCount} 篇日记
+          </div>
+        </div>
+        <div className="calendar-toolbar-actions">
+          <Button size="small" icon={<LeftOutlined />} onClick={() => onChange(value.subtract(1, 'month'))} />
+          <Button size="small" onClick={() => onChange(dayjs())}>
+            今天
+          </Button>
+          <Button size="small" icon={<RightOutlined />} onClick={() => onChange(value.add(1, 'month'))} />
+        </div>
+      </div>
+    )
+  }, [monthTaskCount, monthDiaryCount])
+
+  const renderCell = useCallback((value: Dayjs, info: { type: string; originNode: React.ReactNode }) => {
+    if (info.type !== 'date') return info.originNode
+
+    const dailyTasks = getTasksForDate(value)
+    const hasDiary = hasDiaryForDate(value)
+    const dateKey = getDateKey(value)
+    const isToday = dateKey === todayKey
+    const isSelected = value.isSame(selectedDate, 'day')
+    const originClassName = isValidElement<{ className?: string }>(info.originNode)
+      ? info.originNode.props.className
+      : undefined
+    const isInView = originClassName ? originClassName.includes('in-view') : true
+    const pendingTaskCount = getPendingCountForDate(value)
+
+    return (
+      <div
+        className={clsx(
+          'calendar-day-cell h-full w-full rounded-xl p-2 transition-colors flex flex-col',
+          isSelected ? 'bg-blue-500/15 ring-1 ring-blue-500/30' : 'hover:bg-white/60',
+          isInView ? 'opacity-100' : 'opacity-60'
+        )}
+      >
+        <div className="flex items-start justify-between">
+          <div
+            className={clsx(
+              'w-7 h-7 rounded-lg flex items-center justify-center text-xs font-semibold select-none',
+              isSelected ? 'bg-blue-600 text-white' : isToday ? 'bg-blue-100 text-blue-700' : ''
+            )}
+            style={isSelected || isToday ? undefined : ({ color: 'var(--text-color)' } as React.CSSProperties)}
+          >
+            {value.date()}
+          </div>
+
+          <div className="flex items-center gap-1">
+            {dailyTasks.length > 0 && <div className="calendar-day-count">{dailyTasks.length}</div>}
+            {hasDiary && (
+              <div
+                className="h-7 w-7 rounded-lg flex items-center justify-center text-blue-600 hover:bg-blue-500/10 cursor-pointer"
+                onClick={(e) => {
+                  e.stopPropagation()
+                  if (onOpenDiary) onOpenDiary(value)
+                }}
+              >
+                <Tooltip title="查看日记">
+                  <BookOutlined />
+                </Tooltip>
+              </div>
+            )}
+          </div>
+        </div>
+
+        <div className="calendar-day-summary mt-auto">
+          {dailyTasks.length > 0 && (
+            <div className="calendar-day-chip">
+              <UnorderedListOutlined />
+              <span>{dailyTasks.length} 项</span>
+            </div>
+          )}
+          {pendingTaskCount > 0 && (
+            <div className="calendar-day-chip is-pending">
+              <span>{pendingTaskCount} 未完成</span>
+            </div>
+          )}
+        </div>
+      </div>
+    )
+  }, [getTasksForDate, hasDiaryForDate, getPendingCountForDate, todayKey, selectedDate, onOpenDiary])
+
   return (
     <div className="calendar-card h-full flex flex-col p-4 rounded-2xl border shadow-lg bg-white/65 gap-3 overflow-hidden">
       <div className="calendar-main">
@@ -95,111 +197,8 @@ const TaskCalendar: React.FC<TaskCalendarProps> = ({
           className="custom-calendar"
           fullscreen={false}
           value={selectedDate}
-          headerRender={({ value, onChange }) => {
-            const title = value.format('YYYY 年 M 月')
-            return (
-              <div className="calendar-toolbar">
-                <div className="calendar-toolbar-title-wrap">
-                  <div className="calendar-toolbar-title">{title}</div>
-                  <div className="calendar-toolbar-subtitle">
-                    本月 {monthTaskCount} 个任务 · {monthDiaryCount} 篇日记
-                  </div>
-                </div>
-                <div className="calendar-toolbar-actions">
-                  <Button
-                    size="small"
-                    icon={<LeftOutlined />}
-                    onClick={() => onChange(value.subtract(1, 'month'))}
-                  />
-                  <Button size="small" onClick={() => onChange(dayjs())}>
-                    今天
-                  </Button>
-                  <Button
-                    size="small"
-                    icon={<RightOutlined />}
-                    onClick={() => onChange(value.add(1, 'month'))}
-                  />
-                </div>
-              </div>
-            )
-          }}
-          fullCellRender={(value, info) => {
-            if (info.type !== 'date') return info.originNode
-
-            const dailyTasks = getTasksForDate(value)
-            const hasDiary = hasDiaryForDate(value)
-            const isToday = value.isSame(dayjs(), 'day')
-            const isSelected = value.isSame(selectedDate, 'day')
-            const originClassName = isValidElement<{ className?: string }>(info.originNode)
-              ? info.originNode.props.className
-              : undefined
-            const isInView = originClassName ? originClassName.includes('in-view') : true
-
-            const pendingTaskCount = dailyTasks.filter((task) => !task.isCompleted).length
-
-            return (
-              <div
-                className={clsx(
-                  'calendar-day-cell h-full w-full rounded-xl p-2 transition-colors flex flex-col',
-                  isSelected ? 'bg-blue-500/15 ring-1 ring-blue-500/30' : 'hover:bg-white/60',
-                  isInView ? 'opacity-100' : 'opacity-60'
-                )}
-              >
-                <div className="flex items-start justify-between">
-                  <div
-                    className={clsx(
-                      'w-7 h-7 rounded-lg flex items-center justify-center text-xs font-semibold select-none',
-                      isSelected
-                        ? 'bg-blue-600 text-white'
-                        : isToday
-                          ? 'bg-blue-100 text-blue-700'
-                          : ''
-                    )}
-                    style={
-                      isSelected || isToday
-                        ? undefined
-                        : ({ color: 'var(--text-color)' } as React.CSSProperties)
-                    }
-                  >
-                    {value.date()}
-                  </div>
-
-                  <div className="flex items-center gap-1">
-                    {dailyTasks.length > 0 && (
-                      <div className="calendar-day-count">{dailyTasks.length}</div>
-                    )}
-                    {hasDiary && (
-                      <div
-                        className="h-7 w-7 rounded-lg flex items-center justify-center text-blue-600 hover:bg-blue-500/10 cursor-pointer"
-                        onClick={(e) => {
-                          e.stopPropagation()
-                          if (onOpenDiary) onOpenDiary(value)
-                        }}
-                      >
-                        <Tooltip title="查看日记">
-                          <BookOutlined />
-                        </Tooltip>
-                      </div>
-                    )}
-                  </div>
-                </div>
-
-                <div className="calendar-day-summary mt-auto">
-                  {dailyTasks.length > 0 && (
-                    <div className="calendar-day-chip">
-                      <UnorderedListOutlined />
-                      <span>{dailyTasks.length} 项</span>
-                    </div>
-                  )}
-                  {pendingTaskCount > 0 && (
-                    <div className="calendar-day-chip is-pending">
-                      <span>{pendingTaskCount} 未完成</span>
-                    </div>
-                  )}
-                </div>
-              </div>
-            )
-          }}
+          headerRender={renderHeader}
+          fullCellRender={renderCell}
           onSelect={(date, { source }) => {
             if (source === 'date') {
               setSelectedDate(date)
@@ -306,4 +305,4 @@ const TaskCalendar: React.FC<TaskCalendarProps> = ({
   )
 }
 
-export default TaskCalendar
+export default memo(TaskCalendar)

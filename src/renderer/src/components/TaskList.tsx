@@ -9,6 +9,7 @@ import {
 import { Task } from '../../../shared/types'
 import dayjs from 'dayjs'
 import clsx from 'clsx'
+import { memo } from 'react'
 
 const { Text } = Typography
 
@@ -46,7 +47,7 @@ const TaskList: React.FC<TaskListProps> = ({
 
   return (
     <List
-      className="task-list"
+      className="task-list card-surface"
       itemLayout="horizontal"
       dataSource={tasks}
       renderItem={(task) => (
@@ -121,4 +122,4 @@ const TaskList: React.FC<TaskListProps> = ({
   )
 }
 
-export default TaskList
+export default memo(TaskList)

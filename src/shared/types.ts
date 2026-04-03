@@ -119,6 +119,14 @@ export interface DataTransferResult {
   requiresPassword?: boolean
 }
 
+export interface ImageSaveResult {
+  fileName: string
+  filePath: string
+  mime: string
+  success: boolean
+  message?: string
+}
+
 export type CreateTaskDTO = Omit<Task, 'id' | 'createdAt' | 'isCompleted'>
 export type UpdateTaskDTO = Partial<Task>
 export type CreateDiaryDTO = Omit<Diary, 'id' | 'createdAt' | 'updatedAt'>
